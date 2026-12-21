@@ -210,7 +210,7 @@ typedef struct apty_cell {
 #define APTY_MODE_CURSOR_BLINK 0x20000u    /* ?12 */
 
 typedef struct apty_screen apty_screen;
-typedef void (*apty_reply_fn)(void *user, const char *data, size_t len); /* bytes for the program */
+typedef void (*apty_reply_fn)(void *user, const char *data, size_t len); /* bytes for the program, one whole answer a call */
 typedef void (*apty_osc_fn)(void *user, int code, const char *data, size_t len);
 typedef void (*apty_bell_fn)(void *user);
 

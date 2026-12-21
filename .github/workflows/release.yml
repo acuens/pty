@@ -5,7 +5,9 @@ name: Release
 #   gh workflow run release.yml -f tag=v1.0.0 -f dry_run=false
 # The default is a dry run: everything is built, tested and audited, checksums and
 # acuens-release.json are written to the run summary, but nothing is attested or
-# published. Nothing is installed: the runner images' compilers, Python and Node.js.
+# published. Every step runs bash, on every system; build.sh installs nothing. The
+# build job adds only what a runner image lacks: lld for wasm-ld on Linux (when the
+# image has no wasm-ld) and MSYS2's UCRT64 GCC on Windows (when missing), first on PATH.
 #
 # Jobs: tag (read-only) checks the tag and that it matches APTY_VERSION, extracts the
 # release highlights from CHANGELOG.md (git log as the fallback) and makes the source
@@ -161,6 +163,22 @@ jobs:
           ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
 
+      - name: Ensure Clang and lld for wasm32 (Linux runner)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v wasm-ld >/dev/null 2>&1 && ! ls /usr/lib/llvm-*/bin/wasm-ld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang lld
+          fi
+
+      - name: Ensure MinGW-w64 UCRT64 GCC on PATH (Windows runner)
+        if: runner.os == 'Windows'
+        run: |
+          if [ ! -x /c/msys64/ucrt64/bin/gcc.exe ]; then
+            /c/msys64/usr/bin/pacman.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-gcc
+          fi
+          echo "C:\\msys64\\ucrt64\\bin" >> "$GITHUB_PATH"
+
       - name: The program and the library
         run: ./build.sh build
 
@@ -188,9 +206,15 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: programs-${{ matrix.platform }}
-          path: |
-            build/acuens-pty-${{ inputs.tag }}-${{ matrix.platform }}${{ matrix.ext }}
-            build/acuens-pty-vt-${{ inputs.tag }}.wasm
+          path: build/acuens-pty-${{ inputs.tag }}-${{ matrix.platform }}${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: programs-wasm
+          path: build/acuens-pty-vt-${{ inputs.tag }}.wasm
           if-no-files-found: error
           retention-days: 1
 

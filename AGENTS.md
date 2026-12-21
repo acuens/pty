@@ -33,8 +33,11 @@ rather than changing it? Read `skills/acuens-pty/SKILL.md`.
 - **CLI contract**: table-driven arguments in `apty_cli.c`; `--json` everywhere but `--help` /
   `--version`; exit 2 for any bad argument, 1 for runtime errors; one JSON object on stdout and
   nothing on stderr with `--json`; whole UTF-8 everywhere.
-- **Scripts**: POSIX Bash (3.2-safe) and Python 3 only, LF; nothing installs software; no
-  PowerShell. No private data in files, commits or remotes (`./build.sh audit privacy`).
+- **Scripts**: POSIX Bash (3.2-safe) and Python 3 only, LF; no PowerShell anywhere (workflows run
+  `shell: bash` on every runner). `build.sh` and the tests install nothing; only the workflows'
+  two cloud-runner steps may, and only what the image lacks: lld (Linux) and MSYS2 UCRT64 GCC
+  (Windows), as `audit_workflows` pins them. No private data in files, commits or remotes
+  (`./build.sh audit privacy`).
 
 ## Commands
 

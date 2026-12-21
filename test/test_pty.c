@@ -173,13 +173,14 @@ static void counting(int on)
 typedef struct replies {
     char buf[1024];
     size_t n;
-    int osc_code, bells;
+    int osc_code, bells, calls;
     char osc[256];
 } replies;
 
 static void on_reply(void *u, const char *d, size_t n)
 {
     replies *r = (replies *)u;
+    r->calls++;
     while (n-- && r->n + 1 < sizeof r->buf) r->buf[r->n++] = *d++;
     r->buf[r->n] = 0;
 }
@@ -478,9 +479,20 @@ static void test_screen(void)
         feed(s, "\x1b[?2026$p\x1b[?2026l\x1b[?2026$p\x1b[?9999$p\x1b[4$p");
         CHECK(!strcmp(r.buf, "\x1b[?2026;1$y\x1b[?2026;2$y\x1b[?9999;0$y\x1b[4;2$y") && !(apty_screen_modes(s) & APTY_MODE_SYNC_OUTPUT),
               "DECRQM for ?2026 (set, reset), an unknown mode, IRM");
+        CHECK(r.calls == 4, "four DECRQM queries, four reply calls");
         r.n = 0;
+        r.calls = 0;
+        feed(s, "\x1b[?2026$p");
+        CHECK(r.calls == 1 && !strcmp(r.buf, "\x1b[?2026;2$y"), "DECRQM: the whole ESC [ ? 2026 ; 2 $ y in one reply call");
+        r.n = 0;
+        r.calls = 0;
+        feed(s, "\x1b[1$p\x1b[?1$p");
+        CHECK(r.calls == 2 && !strcmp(r.buf, "\x1b[1;0$y\x1b[?1;1$y"), "DECRQM: an unknown ANSI mode, DECCKM, one call each");
+        r.n = 0;
+        r.calls = 0;
         feed(s, "\x1b[2;3r\x1b[?6h\x1b[2;4H\x1b[6n\x1b[?6n\x1b[>c\x1b[18t\x1b[0c");
         CHECK(!strcmp(r.buf, "\x1b[2;4R\x1b[?2;4R\x1b[>1;10;0c\x1b[8;5;20t\x1b[?62;22c"), "CPR with DECOM, DECXCPR, DA2, XTWINOPS 18, DA1");
+        CHECK(r.calls == 5, "CPR, DECXCPR, DA2, XTWINOPS 18, DA1: one reply call each");
         feed(s, "\x1b]2;Title \xe6\xa0\x87\x01\x07\x1b]0;\xff\xfeok\x07");
         CHECK(!strcmp(apty_screen_title(s), "\xef\xbf\xbd\xef\xbf\xbdok"), "OSC 0 / 2: controls dropped, bad UTF-8 replaced");
         feed(s, "\x1b]52;c;aGVsbG8=\x07");
@@ -492,6 +504,17 @@ static void test_screen(void)
         CHECK(c && c[3].link_id && c[4].link_id && c[3].link_id == c[5].link_id && c[3].link_id != c[4].link_id &&
                   !strcmp(apty_screen_link(s, c[4].link_id), "file:///b") && apty_screen_link(s, 0) == 0,
               "OSC 8 links, the same URI the same id");
+        apty_screen_free(s);
+    }
+    /* ESC [ m resets the pen as ESC [ 0 m does: the OSC 8 link stays until ESC ] 8 ; ; */
+    s = mk(10, 2, 0, 0);
+    if (s) {
+        feed(s, "\x1b]8;;http://x/\x1b\\\x1b[1;31mA\x1b[mB\x1b[0mC\x1b]8;;\x1b\\D");
+        c = apty_screen_row(s, 0);
+        CHECK(c && c[0].link_id && c[1].link_id == c[0].link_id && c[2].link_id == c[0].link_id && c[3].link_id == 0 &&
+                  !strcmp(apty_screen_link(s, c[0].link_id), "http://x/") && c[0].attrs == APTY_ATTR_BOLD && c[0].fg == APTY_COLOR_INDEX(1) &&
+                  c[1].attrs == 0 && c[1].fg == 0 && c[1].bg == 0 && c[2].attrs == 0 && c[2].fg == 0 && c[2].bg == 0 && c[3].attrs == 0,
+              "ESC [ m and ESC [ 0 m keep the OSC 8 link, ESC ] 8 ; ; ends it");
         apty_screen_free(s);
     }
     /* screens */

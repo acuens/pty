@@ -79,7 +79,8 @@ def code_only(text):
     return "".join(out)
 
 
-# words that must not be in the repository, spelled so that this file does not hold them either
+# PowerShell must not be in the repository; package installers must not be in build.sh nor, outside the two runner steps
+# below, in the workflows. Spelled so that this file does not hold the words either.
 PS_WORDS = re.compile("(?i)" + "power" + "shell|" + r"\bpw" + "sh\\b|\\.ps" + "1\\b")
 INSTALLERS = re.compile(r"(?i)apt(-get)? +install|\bpac" + r"man\b|brew +install|choco +install|npm +(install|ci)\b|pip3? +install|\bwin" + "get\\b")
 
@@ -422,6 +423,54 @@ def yaml_lines_ok(text, name):
                 check(False, "workflows: %s:%d an unquoted value with ': '" % (name, i))
 
 
+# The only installing a workflow may do: on the one-off cloud runners, what the image lacks, only when it lacks it, in bash.
+# build.sh installs nothing (audit_source), on the cloud as on any machine.
+PREP_LINUX = """      - name: Ensure Clang and lld for wasm32 (Linux runner)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v wasm-ld >/dev/null 2>&1 && ! ls /usr/lib/llvm-*/bin/wasm-ld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get """ + "install" + """ -y -qq clang lld
+          fi
+"""
+PREP_WINDOWS = """      - name: Ensure MinGW-w64 UCRT64 GCC on PATH (Windows runner)
+        if: runner.os == 'Windows'
+        run: |
+          if [ ! -x /c/msys64/ucrt64/bin/gcc.exe ]; then
+            /c/msys64/usr/bin/pac""" + """man.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-gcc
+          fi
+          echo "C:\\\\msys64\\\\ucrt64\\\\bin" >> "$GITHUB_PATH"
+"""
+
+
+def job_text(t, name):
+    """the lines of one job of a workflow"""
+    m = re.search(r"(?m)^  %s:\n" % re.escape(name), t)
+    if not m:
+        return ""
+    e = re.search(r"(?m)^  [A-Za-z0-9_-]+:\n", t[m.end():])
+    return t[m.start():m.end() + (e.start() if e else len(t) - m.end())]
+
+
+def step_texts(t):
+    """every step of a workflow, its lines joined"""
+    out, cur = [], None
+    for line in t.split("\n"):
+        if line.startswith("      - "):
+            cur = [line]
+            out.append(cur)
+        elif cur is not None and (not line.strip() or line.startswith("        ")):
+            cur.append(line)
+        else:
+            cur = None
+    return ["\n".join(s) for s in out]
+
+
+def before(text, first, then):
+    i, j = text.find(first), text.find(then)
+    return 0 <= i < j
+
+
 def audit_workflows(d):
     ci = read(os.path.join(d, "ci.yml")).decode()
     rel = read(os.path.join(d, "release.yml")).decode()
@@ -435,9 +484,21 @@ def audit_workflows(d):
         check("ubuntu-24.04" in t and "macos-26" in t and "windows-latest" in t, "workflows: %s runners" % name)
         check("retention-days: 1" in t and "persist-credentials: false" in t, "workflows: %s artifact retention / credentials" % name)
         check(not PS_WORDS.search(t), "workflows: %s uses PowerShell" % name)
-        check(not INSTALLERS.search(t), "workflows: %s installs software" % name)
-        check("shell: bash" in t, "workflows: %s runs bash on every system" % name)
+        rest = t.replace(PREP_LINUX, "").replace(PREP_WINDOWS, "")
+        check(not INSTALLERS.search(rest), "workflows: %s installs software outside the two runner steps (lld on Linux, UCRT64 GCC on "
+              "Windows, each only when missing)" % name)
+        check(re.search(r"^defaults:\n  run:\n    shell: bash$", t, re.M) and set(re.findall(r"shell: *(\S+)", t)) == {"bash"},
+              "workflows: %s runs bash, and only bash, on every system" % name)
     check("all_platforms" in ci and "CC: clang" in ci and "AUDIT_IDENTITY: 0" in ci and "./build.sh wasm" in ci, "workflows: ci (Clang, WASM, all_platforms)")
+    for name, jt, prep, then in (("ci.yml linux", job_text(ci, "linux"), PREP_LINUX, "./build.sh wasm"),
+                                 ("ci.yml other", job_text(ci, "other"), PREP_WINDOWS, "./build.sh build"),
+                                 ("release.yml build", job_text(rel, "build"), PREP_LINUX, "./build.sh wasm"),
+                                 ("release.yml build", job_text(rel, "build"), PREP_WINDOWS, "./build.sh build")):
+        check(before(jt, prep, then), "workflows: %s: the runner step %r must come before %s" % (name, prep.split("\n")[0].split(": ", 1)[1], then))
+    ups = [s for s in step_texts(job_text(rel, "build")) if "upload-artifact@" in s]
+    check(len(ups) == 2 and "name: programs-${{ matrix.platform }}" in ups[0] and ".wasm" not in ups[0] and "name: programs-wasm" in ups[1] and
+          "if: runner.os == 'Linux'" in ups[1] and "build/acuens-pty-vt-${{ inputs.tag }}.wasm" in ups[1],
+          "workflows: release.yml build: the program and, on Linux only, the WASM module (programs-wasm) as two artifacts")
     for needle in ("Extract release highlights", "### What's changed", "### Highlights", "**Full Changelog**", "release-changelog", "path: notes",
                    "SHA256SUMS.txt", "acuens-release.json", "attest-build-provenance", "dry_run", "APTY_VERSION", "git archive", "gh release create",
                    "acuens-pty-vt"):
@@ -451,7 +512,9 @@ def audit_workflows(d):
         parsed = "PyYAML not installed: line checks only"
     if not FAILS:
         print("audit workflows: ci.yml and release.yml start by hand only, the four actions pinned to the agreed commits, ubuntu-24.04 / "
-              "macos-26 / windows-latest, bash everywhere, nothing installed, no PowerShell, artifacts kept 1 day; release notes standard "
+              "macos-26 / windows-latest, bash everywhere and no PowerShell; nothing installed but, on the cloud runners and only when missing, "
+              "lld (Linux, before the WASM build) and MSYS2 UCRT64 GCC put on PATH (Windows, before the build); artifacts kept 1 day, the "
+              "WASM module its own artifact; release notes standard "
               "(CHANGELOG section, git log fallback, Full Changelog), SHA256SUMS.txt, acuens-release.json, SLSA attestation; %s" % parsed)
 
 

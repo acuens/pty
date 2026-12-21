@@ -371,11 +371,11 @@ static size_t fmt_u(char *o, unsigned v)
     return n;
 }
 
-/* ESC [ pre a ; b post (b < 0: left out) */
-static void reply2(apty_screen *s, const char *pre, unsigned a, int b, char post)
+/* ESC [ pre a ; b post (b < 0: left out), the whole reply in one call */
+static void reply2(apty_screen *s, const char *pre, unsigned a, int b, const char *post)
 {
     char buf[48];
-    size_t n = 2, k = apty__strlen(pre);
+    size_t n = 2, k = apty__strlen(pre), m = apty__strlen(post);
     if (!s->reply) return;
     buf[0] = 0x1B;
     buf[1] = '[';
@@ -386,7 +386,8 @@ static void reply2(apty_screen *s, const char *pre, unsigned a, int b, char post
         buf[n++] = ';';
         n += fmt_u(buf + n, (unsigned)b);
     }
-    buf[n++] = post;
+    APTY_MEMCPY(buf + n, post, m);
+    n += m;
     s->reply(s->user, buf, n);
 }
 
@@ -619,8 +620,9 @@ static void sgr(apty_screen *s, const apty__parser *p)
 {
     unsigned i = 0, n = p->nparams;
     uint16_t *a = &s->pen.attrs;
-    if (n == 0) {
-        APTY_MEMSET(&s->pen, 0, sizeof s->pen);
+    if (n == 0) { /* as 0: the OSC 8 link stays */
+        s->pen.fg = s->pen.bg = 0;
+        *a = 0;
         return;
     }
     while (i < n) {
@@ -683,15 +685,12 @@ static void decrqm(apty_screen *s, const apty__parser *p)
         uint32_t bit = dec_mode_bit(m);
         if (bit) state = (s->modes & bit) ? 1u : 2u;
         if (m == 1048) state = 2;
-        reply2(s, "?", (unsigned)m, (int)state, '$');
+        reply2(s, "?", (unsigned)m, (int)state, "$y");
     } else if (!p->marker) {
         if (m == 4) state = (s->modes & APTY_MODE_INSERT) ? 1u : 2u;
         if (m == 20) state = (s->modes & APTY_MODE_NEWLINE) ? 1u : 2u;
-        reply2(s, "", (unsigned)m, (int)state, '$');
-    } else {
-        return;
+        reply2(s, "", (unsigned)m, (int)state, "$y");
     }
-    reply_str(s, "y");
 }
 
 static void sc_csi(void *ctx, const apty__parser *p, uint8_t f)
@@ -711,7 +710,7 @@ static void sc_csi(void *ctx, const apty__parser *p, uint8_t f)
             for (i = 0; i < p->nparams; i++) set_dec(s, apty__param(p, i, 0), f == 'h');
         } else if (f == 'n' && a == 6) {
             unsigned row = s->y + 1u - ((s->modes & APTY_MODE_ORIGIN) ? s->top : 0u);
-            reply2(s, "?", row, (int)s->x + 1, 'R');
+            reply2(s, "?", row, (int)s->x + 1, "R");
         }
         return;
     }
@@ -818,7 +817,7 @@ static void sc_csi(void *ctx, const apty__parser *p, uint8_t f)
     case 'm': sgr(s, p); break;
     case 'n':
         if (a == 5) reply_str(s, "\x1b[0n");
-        else if (a == 6) reply2(s, "", s->y + 1u - ((s->modes & APTY_MODE_ORIGIN) ? s->top : 0u), (int)s->x + 1, 'R');
+        else if (a == 6) reply2(s, "", s->y + 1u - ((s->modes & APTY_MODE_ORIGIN) ? s->top : 0u), (int)s->x + 1, "R");
         break;
     case 'r':
         {
@@ -836,7 +835,7 @@ static void sc_csi(void *ctx, const apty__parser *p, uint8_t f)
     case 'u': if (p->nparams == 0) restore_cursor(s); break;
     case 't':
         if (a == 18) {
-            reply2(s, "8;", s->rows, s->cols, 't');
+            reply2(s, "8;", s->rows, s->cols, "t");
         }
         break;
     default: break;

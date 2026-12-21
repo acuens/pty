@@ -4,8 +4,10 @@ name: CI
 # `gh workflow run ci.yml --ref main`). Pushes, pull requests and tags start
 # nothing, so no run uses minutes unasked.
 #
-# Nothing is installed: every step uses the compilers, Python and Node.js that
-# the runner image already has, through bash on every system.
+# Every step runs bash, on every system. build.sh installs
+# nothing; on these one-off cloud runners two steps add only what the image
+# lacks: lld for wasm-ld on Linux (when the image has no wasm-ld), and MSYS2's
+# UCRT64 GCC on Windows (when missing), put first on PATH.
 #
 # Linux: the CLI and the library with GCC; the WASM module with the image's
 # Clang (wasm32, no import); test_pty (VT and screen known answers, real POSIX
@@ -14,7 +16,7 @@ name: CI
 # trapping UBSan; the archive embedded; the CLI contract with GCC and Clang
 # outputs compared byte for byte; the WASM module in Node.js; the benchmark and
 # every audit gate; then the same build and tests with Clang. With
-# all_platforms, macOS (Apple silicon) and Windows (ConPTY, the image's
+# all_platforms, macOS (Apple silicon) and Windows (ConPTY, MSYS2 UCRT64
 # MinGW-w64 GCC) build, test and audit too (gh workflow run ci.yml -f all_platforms=true).
 on:
   workflow_dispatch:
@@ -45,10 +47,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: The image's toolchain (nothing installed)
+      - name: Ensure Clang and lld for wasm32 (Linux runner)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v wasm-ld >/dev/null 2>&1 && ! ls /usr/lib/llvm-*/bin/wasm-ld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang lld
+          fi
+
+      - name: The toolchain
         run: |
           gcc --version | head -n 1
           clang --version | head -n 1
+          command -v wasm-ld || ls /usr/lib/llvm-*/bin/wasm-ld
           python3 --version
           node --version
 
@@ -101,9 +112,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: The image's toolchain (nothing installed)
+      - name: Ensure MinGW-w64 UCRT64 GCC on PATH (Windows runner)
+        if: runner.os == 'Windows'
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then gcc --version | head -n 1; else cc --version | head -n 1; fi
+          if [ ! -x /c/msys64/ucrt64/bin/gcc.exe ]; then
+            /c/msys64/usr/bin/pacman.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-gcc
+          fi
+          echo "C:\\msys64\\ucrt64\\bin" >> "$GITHUB_PATH"
+
+      - name: The toolchain
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then command -v gcc; gcc --version | head -n 1; else cc --version | head -n 1; fi
           python3 --version || python --version
 
       - name: Build the CLI and the library
