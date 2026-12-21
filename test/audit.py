@@ -215,8 +215,8 @@ def audit_binaries(d, osname, cli_max, glibc_max):
         check(syms and not bad, "binaries: libacuens_pty.a defines symbols outside apty_: %s" % bad[:10])
         check(not any(re.fullmatch(r"_?w?main", s) for s in syms), "binaries: libacuens_pty.a defines main")
         rc, members, _ = run(tool("ar", "llvm-ar"), "t", lib)
-        members = {m.strip() for m in members.splitlines() if m.strip()}
-        check(members == LIB_OBJS, "binaries: libacuens_pty.a holds %s (want %s)" % (sorted(members), sorted(LIB_OBJS)))
+        members = {m.strip() for m in members.splitlines() if m.strip() and not m.strip().startswith("__.SYMDEF")}
+        check(rc == 0 and members == LIB_OBJS, "binaries: libacuens_pty.a holds %s (want %s)" % (sorted(members), sorted(LIB_OBJS)))
         notes.append("libacuens_pty.a: %d objects, all apty_*.o, no CLI or WASM glue; %d global symbols, all apty_, no main" % (len(members), len(syms)))
     wobj = os.path.join(d, "obj", "apty_wcwidth.o")
     if os.path.isfile(wobj):
