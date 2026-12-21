@@ -1,7 +1,7 @@
 # acuens/pty
 
 纯 C99、零第三方代码的伪终端与进程树管控库，外加 VT100 / xterm 解析器与虚拟屏幕。一个静态库、一个头文件、
-一个约 75 KB 的命令行程序；解析器与屏幕另编为约 21 KB、零导入的 WebAssembly 模块。
+一个约 75 KB 的命令行程序；解析器与屏幕另编为约 23 KB、零导入的 WebAssembly 模块。
 
 它是 Acuens 终端栈（`pty -> sh -> term`）的最底层，也是 acuens/files、acuens/ssh、acuens/dock、acuens/vm
 内嵌终端以及浏览器 Web 终端共用的引擎。
@@ -80,7 +80,9 @@ const h = w.apty_wasm_screen_new(80, 24, 1000);
 const row = new Uint32Array(w.memory.buffer, w.apty_wasm_row_ptr(h, 0), 80 * 4);
 ```
 
-`apty_wasm_take_reply` 取出应当回送给远端程序（SSH 通道、虚拟机）的应答字节。
+`apty_wasm_take_reply` 取出应当回送给远端程序（SSH 通道、虚拟机）的应答字节。模块最多排队 4,096 字节应答，
+且只收整条：放不下的一条整条丢弃、绝不截断，本次 `apty_wasm_feed` 返回 `APTY_ERR_LIMIT`（-9），此前排队的应答与
+屏幕状态均保持完好。请在每次喂入后取走应答。
 
 ## 保证
 
@@ -88,6 +90,13 @@ const row = new Uint32Array(w.memory.buffer, w.apty_wasm_row_ptr(h, 0), 80 * 4);
   Job Object；POSIX 上信号发往整个进程组。Windows 上即便宿主进程自身被强杀，整棵树也随之消亡。
 - `apty_close` 永不因管道写满而挂起：Windows 上先结束 Job、取消读取、关闭我方管道端，再调用
   `ClosePseudoConsole`（以 9 MiB 未读输出实测，远低于 1 秒）。
+- 程序的最后一帧完整送达，随后是输出结束，再是退出码。Windows 上程序退出后关闭伪控制台时，已挂起 64 KiB 重叠读，
+  管道另有 128 KiB 缓冲（共 192 KiB 末帧余量）：Windows 10 1809 至 Windows 11 23H2 的 `ClosePseudoConsole`
+  会等待 conhost，依赖这份余量；Windows 11 24H2（Build 26100）起它立即返回。
+- 输出可能先于退出状态结束（Linux 先关终端；程序也可能关掉终端继续运行）：`exec` 与 `run` 会等到真实退出码，
+  直至各自的超时。
+- OSC 8：同时最多 64 个不同 URI（`APTY_SCREEN_LINKS`）。任一单元格、画笔或保存的光标仍在使用的链接编号始终指向
+  原 URI；超出容量的新 URI 不挂链接，绝不改动已有链接。
 - 解析器与屏幕的一切输入都有上界：畸形 UTF-8、超长 CSI / OSC / DCS、随机控制字节与穿插缩屏下，光标始终在界内、
   宽字符始终完整（每次测试 10,000 个变异输入）。
 

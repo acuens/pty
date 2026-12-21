@@ -20,9 +20,11 @@ rather than changing it? Read `skills/acuens-pty/SKILL.md`.
   breakaway; no `PSEUDOCONSOLE_INHERIT_CURSOR`; no thread; `apty_close` ends the job, cancels the
   read and closes our pipe ends before `ClosePseudoConsole`. Imports: KERNEL32 and the UCRT only.
 - **POSIX rules**: `posix_openpt` (never openpty / forkpty / libutil), `ptsname_r` or
-  `TIOCPTYGNAME`, `setsid` + `TIOCSCTTY` in the child, async-signal-safe calls only up to `execvp`,
-  the errno through the `O_CLOEXEC` pipe, signals to `-pid`, `EIO` is the end of output. No
-  `_GNU_SOURCE`. Linux links libc.so.6 only (glibc 2.34); macOS libSystem only.
+  `TIOCPTYGNAME`, `setsid` + `TIOCSCTTY` in the child; allocation, the PATH search and `sysconf`
+  before `fork`, then async-signal-safe calls only (plus `ioctl`, Linux `close_range`) up to
+  `execve`, never `environ` changed; the errno through a close-on-exec pipe (`pipe2` with
+  `O_CLOEXEC` on Linux, a checked `FD_CLOEXEC` on macOS), signals to `-pid`, `EIO` is the end of
+  output. No `_GNU_SOURCE`. Linux links libc.so.6 only (glibc 2.34); macOS libSystem only.
 - **Strict inputs**: every length checked, every loop bounded; 16 CSI parameters, values stop at
   65535, OSC payloads over 4096 bytes are dropped whole, malformed UTF-8 is U+FFFD.
 - **Zero warnings**: `-std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -ffp-contract=off`, GCC and

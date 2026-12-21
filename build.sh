@@ -300,17 +300,39 @@ run_tests() {
 
 # ------------------------------------------------------------------ audit
 
+# apty_wcwidth.o built for macOS arm64 (Mach-O) and Linux aarch64 (ELF), freestanding, counted by test/audit.py as
+# audit binaries counts it on those systems (otool -l and llvm-size -A for Mach-O, size -A for ELF)
+cross_objects() {
+    local c=$1 py t os o
+    py=$(find_python) || die "audit: needs Python 3.8+"
+    mkdir -p build/cross
+    for t in arm64-apple-macos12:macos aarch64-linux-gnu:linux; do
+        os=${t#*:}
+        o=build/cross/apty_wcwidth-$os.o
+        "$c" --target="${t%%:*}" -ffreestanding -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Iinclude -Isrc -c -o "$o" src/apty_wcwidth.c ||
+            die "audit arm64: $c --target=${t%%:*} -c src/apty_wcwidth.c failed"
+        if [ "$os" = macos ]; then
+            "$py" -I test/audit.py --sections "$o" --os macos --via otool
+            "$py" -I test/audit.py --sections "$o" --os macos --via size
+        else
+            "$py" -I test/audit.py --sections "$o" --os linux
+        fi
+    done
+}
+
 arm64_check() {
     local c d inc="" sys=()
     for c in clang "${CC:-}"; do
         [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && is_clang "$c" || continue
-        if ! echo '#include <stdlib.h>' | "$c" --target=aarch64-w64-mingw32 -x c -fsyntax-only - >/dev/null 2>&1; then
+        cross_objects "$c"
+        # windows.h, not a C header any libc has: a Linux /usr/include must never pass for MinGW's
+        if ! echo '#include <windows.h>' | "$c" --target=aarch64-w64-mingw32 -x c -fsyntax-only - >/dev/null 2>&1; then
             d=$(dirname "$(command -v "$c")")
-            for inc in "$d/../aarch64-w64-mingw32/include" "$d/../include" "$d/../x86_64-w64-mingw32/include" /usr/share/mingw-w64/include \
-                /usr/x86_64-w64-mingw32/include; do
-                [ -f "$inc/stdlib.h" ] && break
+            for inc in "$d/../aarch64-w64-mingw32/include" "$d/../x86_64-w64-mingw32/include" "$d/../include" \
+                /usr/aarch64-w64-mingw32/include /usr/x86_64-w64-mingw32/include /usr/share/mingw-w64/include; do
+                [ -f "$inc/windows.h" ] && break
             done
-            [ -f "$inc/stdlib.h" ] || { echo "audit arm64: skipped (no MinGW headers for clang)"; return 0; }
+            [ -f "$inc/windows.h" ] || { echo "audit arm64: skipped (no MinGW headers for clang)"; return 0; }
             if command -v cygpath >/dev/null 2>&1; then inc=$(cygpath -m "$inc"); fi
             sys=(-isystem "$inc")
         fi

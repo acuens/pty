@@ -7,7 +7,9 @@ Every command right and wrong: exit status 0 / 1 / 2, one RFC 8259 JSON object o
 --json and nothing on stderr, UTF-8 everywhere; render on crafted streams (and the same bytes from
 the second compiler's build when given); exec as a headless terminal for a real program (input,
 waiting for text, a terminal query answered, a timeout that ends the tree); run with its exit
-code, a log and a timeout. The helper is test_pty in --helper mode.
+code, a log and a timeout; the exit code whichever comes first, the end of the output or the exit
+(also when the program closes its terminal and goes on); --env names as the system compares them.
+The helper is test_pty in --helper mode.
 """
 import json
 import os
@@ -214,6 +216,53 @@ def test_run(cli, helper, work):
     check(rc == 0 and obj.get("exit_code") == 0, "run: piped input reaches the program")
 
 
+def test_exit_status(cli, helper):
+    """the exit code, also when the output ends first (Linux) or the program closes its terminal and goes on"""
+    rounds = 5 if os.name == "nt" else 20
+    bad = []
+    for _ in range(rounds):
+        rc, obj = run_json(cli, "exec", "--json", "--", helper, "--helper", "exit", "7")
+        if rc != 0 or obj.get("ok") is not True or obj.get("exit_code") != 7:
+            bad.append("exec --json: rc %s, exit_code %r" % (rc, obj.get("exit_code")))
+        rc, obj = run_json(cli, "run", "--json", "--", helper, "--helper", "exit", "7")
+        if rc != 0 or obj.get("exit_code") != 7:
+            bad.append("run --json: rc %s, exit_code %r" % (rc, obj.get("exit_code")))
+        rc, out, err = run(cli, "run", "--", helper, "--helper", "exit", "7")
+        if rc != 7:
+            bad.append("run: rc %s" % rc)
+    check(not bad, "exit 7, %d rounds: exec --json, run --json and run report 7 every time %s" % (rounds, bad[:3]))
+    progs = [("closes its terminal and exits 7 100 ms later", [helper, "--helper", "close-exit", "100"])]
+    if os.name != "nt":
+        progs.append(("runs exec </dev/null >/dev/null 2>&1; sleep 0.1; exit 7",
+                      ["/bin/sh", "-c", "exec </dev/null >/dev/null 2>&1; sleep 0.1; exit 7"]))
+    for what, prog in progs:
+        bad = []
+        for _ in range(5):
+            rc, obj = run_json(cli, "exec", "--json", "--", *prog)
+            if rc != 0 or obj.get("exit_code") != 7 or obj.get("timed_out") is not False:
+                bad.append("exec --json: rc %s, exit_code %r" % (rc, obj.get("exit_code")))
+            rc, obj = run_json(cli, "run", "--json", "--", *prog)
+            if rc != 0 or obj.get("exit_code") != 7 or obj.get("timed_out") is not False:
+                bad.append("run --json: rc %s, exit_code %r" % (rc, obj.get("exit_code")))
+            rc, out, err = run(cli, "run", "--", *prog)
+            if rc != 7:
+                bad.append("run: rc %s" % rc)
+        check(not bad, "a program that %s: exec --json, run --json and run get 7, nothing killed, 5 rounds %s" % (what, bad[:3]))
+    return rounds
+
+
+def test_env_names(cli, helper):
+    """APTY_DEMO_\u00c9 and APTY_DEMO_\u00e9: one variable on Windows, where the last given wins; two elsewhere"""
+    big, small = "APTY_DEMO_\u00c9", "APTY_DEMO_\u00e9"
+    rc, a = run_json(cli, "exec", "--env", big + "=first", "--env", small + "=last", "--json", "--", helper, "--helper", "env", "APTY_DEMO_%C3%89")
+    rc, b = run_json(cli, "exec", "--env", small + "=first", "--env", big + "=last", "--json", "--", helper, "--helper", "env", "APTY_DEMO_%C3%89")
+    ta, tb = a.get("text", ""), b.get("text", "")
+    if os.name == "nt":
+        check("VAR=last" in ta and "VAR=last" in tb, "Windows: --env \u00c9=first --env \u00e9=last, and the other way round: one variable, the last wins")
+    else:
+        check("VAR=first" in ta and "VAR=last" in tb, "POSIX: \u00c9 and \u00e9 are two variables, each keeps its value")
+
+
 def main(argv):
     a = argv[1:]
     get = lambda k: a[a.index(k) + 1] if k in a else None
@@ -234,12 +283,15 @@ def main(argv):
     nstreams, same = test_render(cli, cli2, work)
     test_exec(cli, helper)
     test_run(cli, helper, work)
+    rounds = test_exit_status(cli, helper)
+    test_env_names(cli, helper)
     if FAILS:
         print("cli_test: %d of %d checks FAILED" % (len(FAILS), COUNT[0]))
         return 1
     print("cli_test: %d checks, all PASS (%d bad argument lists exit 2 with and without --json; render on %d streams%s; exec and run on real "
-          "programs; %.1f s)" % (COUNT[0], len(BAD), nstreams, ", byte for byte the same from the second compiler's build" if cli2 else "",
-                                 time.time() - t0))
+          "programs; exit code 7 in %d rounds of exec --json, run --json and run, also after the program closed its terminal; --env names as "
+          "the system compares them; %.1f s)" % (COUNT[0], len(BAD), nstreams, ", byte for byte the same from the second compiler's build" if cli2 else "",
+                                                 rounds, time.time() - t0))
     return 0
 
 

@@ -156,16 +156,12 @@ static size_t env_name_len(const wchar_t *e)
     return i;
 }
 
+/* names compare as Windows compares them: ordinal, case folded by the system's table (CompareStringOrdinal,
+ * KERNEL32), the same for finding the last of one name, the defaults, merging and sorting the block */
 static int env_cmp_name(const wchar_t *a, size_t na, const wchar_t *b, size_t nb)
 {
-    size_t i;
-    for (i = 0; i < na && i < nb; i++) {
-        unsigned x = a[i], y = b[i];
-        if (x >= 'a' && x <= 'z') x -= 32u;
-        if (y >= 'a' && y <= 'z') y -= 32u;
-        if (x != y) return x < y ? -1 : 1;
-    }
-    return na < nb ? -1 : na > nb ? 1 : 0;
+    int r = CompareStringOrdinal(a, na > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)na, b, nb > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)nb, TRUE);
+    return r - CSTR_EQUAL; /* CSTR_LESS_THAN, CSTR_EQUAL, CSTR_GREATER_THAN: -1, 0, 1 */
 }
 
 static int env_sort(const void *a, const void *b)
@@ -185,7 +181,7 @@ static int env_named(const wchar_t *const *list, size_t n, const wchar_t *e)
 static const wchar_t TERM_DEFAULT[] = L"TERM=xterm-256color";
 static const wchar_t COLORTERM_DEFAULT[] = L"COLORTERM=truecolor";
 
-/* the CREATE_UNICODE_ENVIRONMENT block, sorted by name without regard to case */
+/* the CREATE_UNICODE_ENVIRONMENT block, sorted by name without regard to case (Unicode, ordinal) */
 static wchar_t *env_block(const apty_spawn_opts *o, int *rc)
 {
     wchar_t **user = 0, *sys = 0, *block = 0;
@@ -475,7 +471,10 @@ static int has_exited(apty_proc *p)
 
 /* ConPTY keeps its output open after the program exits until the pseudo console is closed: with
  * the program gone and our read waiting on an empty pipe, close it; conhost paints its last frame
- * into the pipe (our 64 KiB read and the pipe's buffer have room) and exits, and the read ends. */
+ * into the pipe and exits, and the read ends. On Windows 10 1809 to Windows 11 23H2
+ * ClosePseudoConsole waits for conhost, which needs room for that frame: our pending 64 KiB
+ * overlapped read and the pipe's 128 KiB buffer, 192 KiB in all, always more than one frame of the
+ * largest screen ConPTY paints here. From Windows 11 24H2 (build 26100) it returns at once. */
 static int drain_if_exited(apty_proc *p)
 {
     if (p->pc && p->pending && has_exited(p)) {

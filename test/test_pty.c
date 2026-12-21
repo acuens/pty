@@ -33,6 +33,12 @@
 #include <string.h>
 #include "apty_internal.h"
 
+#ifdef _WIN32
+#define EXIT_ROUNDS 6 /* ConPTY: EOF only after the exit, the order cannot change */
+#else
+#define EXIT_ROUNDS 24
+#endif
+
 static int g_checks, g_fails;
 static const char *g_self;
 static char g_work[1024] = "build/test-work";
@@ -296,7 +302,7 @@ static int row_ok(const apty_cell *r, unsigned cols)
     return 1;
 }
 
-/* the invariants: cursor inside, wide characters whole, text valid UTF-8 */
+/* the invariants: cursor inside, wide characters whole, text valid UTF-8, OSC 8 link counts exact */
 static int screen_ok(const apty_screen *s)
 {
     apty_cursor c;
@@ -308,7 +314,8 @@ static int screen_ok(const apty_screen *s)
         if (!row_ok(apty_screen_row(s, y), cols)) return 0;
     for (i = 0; i < apty_screen_scrollback_count(s); i++)
         if (!row_ok(apty_screen_scrollback_row(s, i), cols)) return 0;
-    return valid_utf8(text(s, APTY_DUMP_SCROLLBACK)) && valid_utf8(apty_screen_title(s)) && valid_utf8(apty_screen_cwd(s));
+    return valid_utf8(text(s, APTY_DUMP_SCROLLBACK)) && valid_utf8(apty_screen_title(s)) && valid_utf8(apty_screen_cwd(s)) &&
+           apty__screen_links_ok(s);
 }
 
 /* ------------------------------------------------------------------ the parser's events */
@@ -623,6 +630,7 @@ static const char *const SEEDS[] = {
     "\x1b[?47h\x1b[?1047h\x1b[?1048h\x1b[?1048l\x1b[?1047l\x1b[?47l",
     "\xe4\xb8\xad\xe4\xb8\xad\xe4\xb8\xad\xe4\xb8\xad\xe4\xb8\xad\xe4\xb8\xad\b\b\b\x1b[2D\xe6\x96\x87x",
     "\x1b#8\x1b[1;1H\x1b[J\x1b[1J\x1b[2K\x1b[1K",
+    "\x1b]8;;u:1\x07A\xe4\xb8\xad\x1b]8;;u:2\x07B\x1b[2@\x1b[P\x1b[3J\x1b]8;;\x07\x1b[S\x1b[2X",
 };
 
 static const unsigned char SPICE[] = {0x1b, '[', ']', 'P', ';', ':', '?', '>', 0x07, 0x18, 0x1a, 0x9c, 0xc3, 0xe4, 0xf0, 0x80, 0xbf, '0',
@@ -769,6 +777,115 @@ static void test_split_and_fuzz(long fuzz)
     printf("fuzz: %ld inputs, %lu bytes, %ld resizes in between, every invariant held\n", fuzz, (unsigned long)total, resizes);
 }
 
+/* ------------------------------------------------------------------ OSC 8 links under pressure */
+
+static void link_seq(char *out, size_t cap, unsigned k) /* link "u:k", then the character U+E000 + k */
+{
+    char ch[5];
+    int n = apty__utf8_put(0xE000u + k, ch);
+    ch[n] = 0;
+    snprintf(out, cap, "\x1b]8;;u:%u\x1b\\%s", k, ch);
+}
+
+/* every cell written with U+E000 + k that has a link still names u:k */
+static int links_name_their_uri(const apty_screen *s)
+{
+    uint16_t x, cols = apty_screen_cols(s), rows = apty_screen_rows(s);
+    uint32_t i, nsb = apty_screen_scrollback_count(s);
+    char want[32];
+    for (i = 0; i < nsb + rows; i++) {
+        const apty_cell *r = i < nsb ? apty_screen_scrollback_row(s, i) : apty_screen_row(s, (uint16_t)(i - nsb));
+        for (x = 0; r && x < cols; x++) {
+            const char *got;
+            if (!r[x].link_id || r[x].cp < 0xE000u || r[x].cp >= 0xE000u + 6400u) continue;
+            got = apty_screen_link(s, r[x].link_id);
+            snprintf(want, sizeof want, "u:%u", (unsigned)(r[x].cp - 0xE000u));
+            if (!got || strcmp(got, want)) return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_links(void)
+{
+    static const char *const OPS[] = {"\r\n", "\x1b[2@", "\x1b[3P", "\x1b[2X", "\x1b[K", "\x1b[1K", "\x1b[J", "\x1b[1J", "\x1b[2J", "\x1b[3J",
+                                      "\x1b[L", "\x1b[2M", "\x1b[S", "\x1b[2T", "\x1bM", "\x1b[H", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h",
+                                      "\x1b[?1047l", "\x1b#8", "\x1b" "7", "\x1b" "8", "\x1b[2;4r", "\x1b[r", "\x1b" "c", "\xe4\xb8\xad",
+                                      "\x1b[4h", "\x1b[4l", "\x1b[?7l", "\x1b[?7h", "\x1b]8;;\x1b\\", "x"};
+    apty_screen *s;
+    const apty_cell *c;
+    char seq[160], want[64];
+    unsigned i, y, bad = 0, zero = 0, step, k, next = 0;
+    long before, allocs;
+    counting(1);
+    /* more URIs than ids on one screen */
+    s = mk(12, APTY_SCREEN_LINKS + 10, 0, 0);
+    if (s) {
+        before = g_total;
+        for (i = 0; i < APTY_SCREEN_LINKS + 8u; i++) {
+            snprintf(seq, sizeof seq, "\x1b]8;;https://x.example/%u\x1b\\L%u\x1b]8;;\x1b\\\r\n", i, i);
+            feed(s, seq);
+        }
+        allocs = g_total - before;
+        for (y = 0; y < APTY_SCREEN_LINKS + 8u; y++) {
+            const char *got;
+            c = apty_screen_row(s, (uint16_t)y);
+            snprintf(want, sizeof want, "https://x.example/%u", y);
+            got = c && c[0].link_id ? apty_screen_link(s, c[0].link_id) : 0;
+            if (y < APTY_SCREEN_LINKS) bad += !got || strcmp(got, want) || c[1].link_id != c[0].link_id;
+            else zero += !c || c[0].link_id != 0;
+        }
+        CHECK(!bad && !zero && allocs == 0 && apty__screen_links_ok(s),
+              "OSC 8: 64 URIs on one screen keep their ids and targets; 8 more get no link (link_id 0); no allocation");
+        feed(s, "\x1b[2J\x1b]8;;https://new.example/\x1b\\N\x1b]8;;\x1b\\");
+        c = apty_screen_row(s, APTY_SCREEN_LINKS + 8u);
+        CHECK(c && c[0].cp == 'N' && c[0].link_id && apty_screen_link(s, c[0].link_id) && !strcmp(apty_screen_link(s, c[0].link_id), "https://new.example/") &&
+                  apty__screen_links_ok(s) && g_total == before,
+              "OSC 8: after ED 2 the ids are free again, a new URI gets one");
+        apty_screen_free(s);
+    }
+    /* rows that leave the scrollback give their ids back */
+    s = mk(12, 4, 8, 0);
+    if (s) {
+        before = g_total;
+        for (i = 0; i < 3u * APTY_SCREEN_LINKS; i++) {
+            link_seq(seq, sizeof seq, i);
+            feed(s, seq);
+            feed(s, "\x1b]8;;\x1b\\\r\n");
+        }
+        allocs = g_total - before;
+        bad = 0;
+        for (i = 0; i < apty_screen_scrollback_count(s); i++) bad += apty_screen_scrollback_row(s, i)[0].link_id == 0;
+        CHECK(apty_screen_scrollback_count(s) == 8 && !bad && links_name_their_uri(s) && apty__screen_links_ok(s) && allocs == 0,
+              "OSC 8: 192 URIs through 4 rows and 8 of scrollback: evicted rows free their ids, every kept row still has its own");
+        apty_screen_free(s);
+    }
+    /* random erasing, scrolling, inserting, deleting, screens, resets, resizes: targets never change */
+    s = mk(20, 6, 10, 0);
+    bad = 0;
+    zero = 0;
+    for (step = 0; s && step < 20000u; step++) {
+        k = rnd() % 4;
+        if (k == 0) {
+            link_seq(seq, sizeof seq, next < 6400u ? next++ : rnd() % 6400u);
+            feed(s, seq);
+        } else if (k == 1) {
+            link_seq(seq, sizeof seq, rnd() % (next ? next : 1u));
+            feed(s, seq);
+        } else if (k == 2 && rnd() % 64 == 0) {
+            apty_screen_resize(s, (uint16_t)(1 + rnd() % 30), (uint16_t)(1 + rnd() % 9));
+        } else {
+            feed(s, OPS[rnd() % (sizeof OPS / sizeof OPS[0])]);
+        }
+        if (!links_name_their_uri(s)) bad++;
+        if (!apty__screen_links_ok(s)) zero++;
+    }
+    CHECK(s && !bad && !zero, "OSC 8: 20000 random steps, every linked cell keeps its URI and the counts stay exact");
+    apty_screen_free(s);
+    counting(0);
+    CHECK(g_live == 0, "OSC 8 tests: no allocation left");
+}
+
 /* ------------------------------------------------------------------ allocation failures */
 
 static void test_alloc_failures(void)
@@ -826,6 +943,8 @@ static void term_reply(void *u, const char *d, size_t n)
     if (t->p) apty_write(t->p, d, n, 0);
 }
 
+static int g_env_mode = APTY_ENV_MERGE;
+
 static int term_start(term *t, const char *const *argv, const char *cwd, const char *const *env, int *os_error)
 {
     apty_spawn_opts o;
@@ -842,6 +961,7 @@ static int term_start(term *t, const char *const *argv, const char *cwd, const c
     o.argv = argv;
     o.cwd = cwd;
     o.env = env;
+    o.env_mode = g_env_mode;
     rc = apty_spawn(&o, &t->p, os_error);
     if (rc) {
         apty_screen_free(t->s);
@@ -928,20 +1048,86 @@ static void test_pty(void)
     CHECK(helper_run("cwd", "-", dir, 0, "\xe7\x9b\xae\xe5\xbd\x95 dir", &code) && code == 0, "the working directory (UTF-8, a space)");
     CHECK(helper_run("exit", "0", 0, 0, 0, &code) && code == 0, "exit code 0");
     CHECK(helper_run("exit", "7", 0, 0, 0, &code) && code == 7, "exit code 7");
+    /* the end of the output and the exit come in either order (Linux closes the terminal before the
+     * exit status shows; a program can close it and go on): after EOF the exit code is still there */
+    {
+        int i, good = 0, started = 0;
+        for (i = 0; i < EXIT_ROUNDS; i++) {
+            av[0] = g_self;
+            av[1] = "--helper";
+            av[2] = i % 2 ? "close-exit" : "exit";
+            av[3] = i % 2 ? "100" : "7";
+            av[4] = 0;
+            if (term_start(&t, av, 0, 0, 0) != APTY_OK) continue;
+            started++;
+            if (term_wait(&t, 0, 15000) && apty_wait(t.p, 5000, &code) == APTY_OK && code == 7) good++;
+            term_end(&t);
+        }
+        CHECK(started == EXIT_ROUNDS && good == EXIT_ROUNDS,
+              "exit 7, and closing the terminal 100 ms before exit 7: after EOF apty_wait gets 7, every round");
+        printf("pty: %d of %d programs gave exit code 7 after EOF (half closed their terminal first)\n", good, EXIT_ROUNDS);
+    }
+#ifdef _WIN32
+    /* one variable for Windows: APTY_DEMO_\u00c9 and APTY_DEMO_\u00e9; the last one given wins, merged or alone */
+    {
+        static const char *const ab[3] = {"APTY_DEMO_\xc3\x89=first", "APTY_DEMO_\xc3\xa9=last", 0};
+        static const char *const ba[3] = {"APTY_DEMO_\xc3\xa9=first", "APTY_DEMO_\xc3\x89=last", 0};
+        int good = 0;
+        good += helper_run("env", "APTY_DEMO_%C3%89", 0, ab, "VAR=last", 0);
+        good += helper_run("env", "APTY_DEMO_%C3%A9", 0, ba, "VAR=last", 0);
+        g_env_mode = APTY_ENV_REPLACE;
+        good += helper_run("env", "APTY_DEMO_%C3%A9", 0, ab, "VAR=last", 0);
+        good += helper_run("env", "APTY_DEMO_%C3%89", 0, ba, "VAR=last", 0);
+        g_env_mode = APTY_ENV_MERGE;
+        CHECK(good == 4, "Windows: names that differ only in non-ASCII case are one variable, the last wins (both orders, merged and alone)");
+    }
+#endif
+    /* a program that writes a few KiB and exits at once: all of its last frame, then EOF, then 7 */
+    av[0] = g_self;
+    av[1] = "--helper";
+    av[2] = "final-frame";
+    av[3] = "200";
+    av[4] = 0;
+    rc = term_start(&t, av, 0, 0, 0);
+    CHECK(rc == APTY_OK, "term_start: the final-frame helper");
+    if (rc == APTY_OK) {
+        char b[8192];
+        size_t got, bytes = 0;
+        int r2 = APTY_WOULDBLOCK;
+        t0 = now_ms();
+        while (now_ms() - t0 < 15000.0) {
+            while ((r2 = apty_read(t.p, b, sizeof b, &got)) == APTY_OK) {
+                bytes += got;
+                apty_screen_feed(t.s, b, got);
+            }
+            if (r2 != APTY_WOULDBLOCK) break;
+            apty_poll(t.p, 200, &ev);
+        }
+        t1 = now_ms();
+        code = -1;
+        CHECK(r2 == APTY_EOF && strstr(text(t.s, APTY_DUMP_SCROLLBACK), "FINAL-FRAME-OK") && apty_wait(t.p, 5000, &code) == APTY_OK && code == 7 &&
+                  t1 - t0 < 10000.0,
+              "a program that exits right after writing: its last frame whole (the marker), then EOF, exit code 7, in time");
+        printf("pty: final frame of a program that exits at once: %lu bytes, EOF after %.1f ms, exit code %d\n", (unsigned long)bytes, t1 - t0, code);
+        term_end(&t);
+    }
     /* the exit wakes apty_poll once, then it waits for the end of the output: no spinning */
     av[0] = g_self;
     av[1] = "--helper";
     av[2] = "exit";
     av[3] = "0";
     av[4] = 0;
-    if (term_start(&t, av, 0, 0, 0) == APTY_OK) {
-        int polls = 0, exits = 0;
+    rc = term_start(&t, av, 0, 0, 0);
+    CHECK(rc == APTY_OK, "term_start: the exit helper for apty_poll");
+    if (rc == APTY_OK) {
+        int polls = 0;
         while (!t.eof && polls < 1000) {
-            if (apty_poll(t.p, 10000, &ev) == APTY_OK && (ev & APTY_POLL_EXIT)) exits++;
+            apty_poll(t.p, 10000, &ev);
             term_pump(&t);
             polls++;
         }
-        CHECK(t.eof && polls < 50 && exits >= 1, "apty_poll(-1) until EOF: a few wake-ups, not a busy loop");
+        CHECK(t.eof && polls < 50 && apty_wait(t.p, 5000, &code) == APTY_OK && code == 0,
+              "apty_poll (10 s) until EOF: a few wake-ups, no busy loop; then the exit code, the exit before or after EOF");
         printf("pty: a program's end took %d apty_poll calls to reach EOF\n", polls);
         term_end(&t);
     }
@@ -958,7 +1144,9 @@ static void test_pty(void)
         aa[7] = "";
         aa[8] = "x\\\\ y\\";
         aa[9] = 0;
-        if (term_start(&t, aa, 0, 0, 0) == APTY_OK) {
+        rc = term_start(&t, aa, 0, 0, 0);
+        CHECK(rc == APTY_OK, "term_start: the argv helper");
+        if (rc == APTY_OK) {
             const char *s;
             term_wait(&t, 0, 15000);
             s = text(t.s, APTY_DUMP_SCROLLBACK);
@@ -1004,7 +1192,9 @@ static void test_pty(void)
     /* UTF-8 both ways */
     av[2] = "echo";
     av[3] = 0;
-    if (term_start(&t, av, 0, 0, 0) == APTY_OK) {
+    rc = term_start(&t, av, 0, 0, 0);
+    CHECK(rc == APTY_OK, "term_start: the echo helper");
+    if (rc == APTY_OK) {
         CHECK(term_wait(&t, "READY", 15000), "echo helper ready");
         WRITEL(t.p, "\xe4\xbd\xa0\xe5\xa5\xbd h\xc3\xa9llo \xe2\x9c\x93\r");
         CHECK(term_wait(&t, "ECHO:\xe4\xbd\xa0\xe5\xa5\xbd h\xc3\xa9llo \xe2\x9c\x93", 15000), "UTF-8 typed in comes back");
@@ -1013,7 +1203,9 @@ static void test_pty(void)
     }
     /* resizing */
     av[2] = "size";
-    if (term_start(&t, av, 0, 0, 0) == APTY_OK) {
+    rc = term_start(&t, av, 0, 0, 0);
+    CHECK(rc == APTY_OK, "term_start: the size helper");
+    if (rc == APTY_OK) {
         CHECK(term_wait(&t, "SIZE 80x24", 15000), "the program sees 80 x 24");
         CHECK(apty_resize(t.p, 100, 30) == APTY_OK && apty_screen_resize(t.s, 100, 30) == APTY_OK, "apty_resize");
         WRITEL(t.p, "\r");
@@ -1023,7 +1215,9 @@ static void test_pty(void)
     }
     /* Ctrl+C */
     av[2] = "wait-int";
-    if (term_start(&t, av, 0, 0, 0) == APTY_OK) {
+    rc = term_start(&t, av, 0, 0, 0);
+    CHECK(rc == APTY_OK, "term_start: the wait-int helper");
+    if (rc == APTY_OK) {
         CHECK(term_wait(&t, "READY", 15000), "wait-int helper ready");
         CHECK(apty_signal(t.p, APTY_SIG_INT) == APTY_OK, "APTY_SIG_INT");
         CHECK(apty_wait(t.p, 10000, &code) == APTY_OK && code == 42, "the program got Ctrl+C (exit 42)");
@@ -1035,7 +1229,9 @@ static void test_pty(void)
     av[2] = "sleep";
     av[3] = "60";
     av[4] = 0;
-    if (term_start(&t, av, 0, 0, 0) == APTY_OK) {
+    rc = term_start(&t, av, 0, 0, 0);
+    CHECK(rc == APTY_OK, "term_start: the sleep helper");
+    if (rc == APTY_OK) {
         CHECK(term_wait(&t, "SLEEPING", 15000), "sleep helper ready");
         CHECK(apty_wait(t.p, 0, &code) == APTY_TIMEOUT && apty_poll(t.p, 0, &ev) == APTY_TIMEOUT, "still running: wait and poll time out");
         t0 = now_ms();
@@ -1048,7 +1244,9 @@ static void test_pty(void)
     /* no orphaned grandchild */
     av[2] = "grandchild";
     av[3] = 0;
-    if (term_start(&t, av, 0, 0, 0) == APTY_OK) {
+    rc = term_start(&t, av, 0, 0, 0);
+    CHECK(rc == APTY_OK, "term_start: the grandchild helper");
+    if (rc == APTY_OK) {
         const char *g;
         CHECK(term_wait(&t, "GRANDCHILD ", 15000), "the child started a grandchild");
         g = strstr(text(t.s, APTY_DUMP_SCROLLBACK), "GRANDCHILD ");
@@ -1063,7 +1261,9 @@ static void test_pty(void)
     }
     /* the host dies: its tree goes with it */
     av[2] = "crash-host";
-    if (term_start(&t, av, 0, 0, 0) == APTY_OK) {
+    rc = term_start(&t, av, 0, 0, 0);
+    CHECK(rc == APTY_OK, "term_start: the crash-host helper");
+    if (rc == APTY_OK) {
         const char *g;
         CHECK(term_wait(&t, "GRANDCHILD ", 15000), "the crashing host started its program");
         g = strstr(text(t.s, APTY_DUMP_SCROLLBACK), "GRANDCHILD ");
@@ -1076,7 +1276,9 @@ static void test_pty(void)
     /* a flood nobody reads, then kill and close */
     av[2] = "flood";
     av[3] = "9437184";
-    if (term_start(&t, av, 0, 0, 0) == APTY_OK) {
+    rc = term_start(&t, av, 0, 0, 0);
+    CHECK(rc == APTY_OK, "term_start: the flood helper (kill + close)");
+    if (rc == APTY_OK) {
         pid = (long)apty_pid(t.p);
         nap(400);
         t0 = now_ms();
@@ -1089,7 +1291,9 @@ static void test_pty(void)
         printf("pty: 9 MiB flood unread, apty_kill + apty_close in %.1f ms (limit 1000)\n", t1 - t0);
     }
     /* and closed without a kill while it floods */
-    if (term_start(&t, av, 0, 0, 0) == APTY_OK) {
+    rc = term_start(&t, av, 0, 0, 0);
+    CHECK(rc == APTY_OK, "term_start: the flood helper (close alone)");
+    if (rc == APTY_OK) {
         pid = (long)apty_pid(t.p);
         nap(300);
         t0 = now_ms();
@@ -1100,14 +1304,13 @@ static void test_pty(void)
         printf("pty: 9 MiB flood unread, apty_close alone in %.1f ms\n", t1 - t0);
     }
     /* nothing leaks across spawns */
-    helper_run("exit", "0", 0, 0, 0, 0);
-    h0 = open_handles();
     {
-        int i;
-        for (i = 0; i < 5; i++) helper_run("exit", "0", 0, 0, 0, 0);
+        int i, ran = helper_run("exit", "0", 0, 0, 0, 0);
+        h0 = open_handles();
+        for (i = 0; i < 5; i++) ran += helper_run("exit", "0", 0, 0, 0, 0);
+        h1 = open_handles();
+        CHECK(ran == 6 && h1 == h0, "five spawns later: no handle or descriptor left open");
     }
-    h1 = open_handles();
-    CHECK(h1 == h0, "five spawns later: no handle or descriptor left open");
     /* allocation failures in apty_spawn */
     {
         long at;
@@ -1176,6 +1379,8 @@ static void on_sigint(int sig)
 }
 #endif
 
+static int hexd(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; }
+
 static int helper(int argc, char **argv)
 {
     const char *mode = argv[2], *arg = argc > 3 ? argv[3] : "";
@@ -1183,23 +1388,59 @@ static int helper(int argc, char **argv)
     SetConsoleOutputCP(CP_UTF8);
 #endif
     if (!strcmp(mode, "exit")) return atoi(arg);
+    if (!strcmp(mode, "close-exit")) { /* closes its terminal, goes on for arg ms, exits 7 */
+        int ms = atoi(arg);
+#ifdef _WIN32
+        CloseHandle(GetStdHandle(STD_INPUT_HANDLE));
+        CloseHandle(GetStdHandle(STD_OUTPUT_HANDLE));
+        CloseHandle(GetStdHandle(STD_ERROR_HANDLE));
+#else
+        close(0);
+        close(1);
+        close(2);
+#endif
+        nap(ms);
+        return 7;
+    }
+    if (!strcmp(mode, "final-frame")) { /* arg lines and a last one, then exit 7 at once */
+        int i, n = atoi(arg);
+        for (i = 0; i < n; i++) printf("line %04d of the final frame: the output of a program that exits at once\n", i);
+        printf("FINAL-FRAME-OK\n");
+        fflush(stdout);
+        return 7;
+    }
     if (!strcmp(mode, "argv")) {
         int i;
         for (i = 3; i < argc; i++) printf("ARG%d=[%s]\n", i - 2, argv[i]);
         printf("ARGC=%d\n", argc - 3);
         return 0;
     }
-    if (!strcmp(mode, "env")) {
+    if (!strcmp(mode, "env")) { /* the name may carry %XX escapes: a Windows argv is not UTF-8 */
+        char nm[256];
+        size_t i, k = 0;
 #ifdef _WIN32
         wchar_t w[512], name[128];
         char u[1024];
-        MultiByteToWideChar(CP_UTF8, 0, arg, -1, name, 128);
+#endif
+        for (i = 0; arg[i] && k + 1 < sizeof nm; i++) {
+            if (arg[i] == '%' && hexd(arg[i + 1]) >= 0 && hexd(arg[i + 2]) >= 0) {
+                nm[k++] = (char)(hexd(arg[i + 1]) * 16 + hexd(arg[i + 2]));
+                i += 2;
+            } else {
+                nm[k++] = arg[i];
+            }
+        }
+        nm[k] = 0;
+#ifdef _WIN32
+        MultiByteToWideChar(CP_UTF8, 0, nm, -1, name, 128);
         if (!GetEnvironmentVariableW(name, w, 512)) w[0] = 0;
         WideCharToMultiByte(CP_UTF8, 0, w, -1, u, sizeof u, 0, 0);
         printf("VAR=%s\n", u);
 #else
-        const char *v = getenv(arg);
-        printf("VAR=%s\n", v ? v : "");
+        {
+            const char *v = getenv(nm);
+            printf("VAR=%s\n", v ? v : "");
+        }
 #endif
         return 0;
     }
@@ -1435,6 +1676,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, 0, _IONBF, 0);
     test_parser();
     test_screen();
+    test_links();
     test_alloc_failures();
     test_split_and_fuzz(fuzz);
     test_tty();

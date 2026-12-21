@@ -588,7 +588,16 @@ static int cmd_exec(args *a)
         if ((ev & APTY_POLL_EXIT) && exited_at < 0) exited_at = now_ms();
         if (eof) break;
     }
-    if (apty_wait(x.p, 0, &code) == APTY_OK) exited = 1;
+    if (eof && !matched && !timed_out) {
+        /* the output can end before the exit status shows (the kernel closes the terminal first; a
+         * program may close it and go on): wait for the status in the time left */
+        long long left = deadline - now_ms();
+        if (apty_wait(x.p, left > 0 ? (int)left : 0, &code) == APTY_OK) exited = 1;
+        else timed_out = 1;
+    } else if (apty_wait(x.p, 0, &code) == APTY_OK) {
+        exited = 1;
+    }
+    if (exited && code < 0) exited = 0; /* reaped elsewhere: no code to report */
     if (!exited || matched) apty_kill(x.p);
     text = screen_text(x.s, 0);
     ok = !timed_out && (a->wait ? matched : 1);
@@ -716,7 +725,7 @@ static int cmd_run(args *a)
     uint16_t tc = 0, tr = 0;
     long cols = a->cols, rows = a->rows;
     long long start = now_ms(), exited_at = -1;
-    int raw = 0, stdin_open = 1, eof = 0, timed_out = 0, code = -1, rc;
+    int raw = 0, stdin_open = 1, eof = 0, timed_out = 0, code = -1, got = 0, rc;
     size_t bytes = 0;
     unsigned ev;
 #ifdef _WIN32
@@ -776,8 +785,40 @@ static int cmd_run(args *a)
         if ((ev & APTY_POLL_EXIT) && exited_at < 0) exited_at = now_ms();
         if (eof) break;
     }
+    if (eof && !timed_out) {
+        /* the output can end before the exit status shows: wait for it (until --timeout-ms), in
+         * slices so that Ctrl+C still reaches the program; with the program's terminal gone, this
+         * one leaves raw mode and Ctrl+C is ours again */
+        if (raw) {
+            apty_tty_restore(&saved);
+            raw = 0;
+#ifdef _WIN32
+            SetConsoleCtrlHandler(on_ctrl, TRUE);
+#else
+            sigaction(SIGINT, &sa, 0);
+#endif
+        }
+        for (;;) {
+            long long now = now_ms();
+            int slice = 50;
+            if (a->timeout > 0 && now >= start + a->timeout) {
+                timed_out = 1;
+                break;
+            }
+            if (a->timeout > 0 && start + a->timeout - now < slice) slice = (int)(start + a->timeout - now);
+            if (apty_wait(x.p, slice, &code) == APTY_OK) {
+                got = 1;
+                break;
+            }
+            if (g_int) {
+                g_int = 0;
+                apty_signal(x.p, APTY_SIG_INT);
+            }
+        }
+    }
     if (timed_out) apty_kill(x.p);
-    apty_wait(x.p, timed_out ? 5000 : 0, &code);
+    if (!got) got = apty_wait(x.p, timed_out ? 5000 : 0, &code) == APTY_OK;
+    if (code < 0) got = 0; /* reaped elsewhere: no code to report */
     apty_close(x.p);
     if (raw) apty_tty_restore(&saved);
 #ifdef _WIN32
@@ -795,7 +836,7 @@ static int cmd_run(args *a)
             bjs(&b, "timed out");
         }
         bkey(&b, "exit_code");
-        if (timed_out) bstr(&b, "null");
+        if (timed_out || !got) bstr(&b, "null");
         else bnum(&b, code);
         bkey(&b, "timed_out");
         bstr(&b, timed_out ? "true" : "false");
@@ -811,7 +852,7 @@ static int cmd_run(args *a)
         out_buf(&b);
         return timed_out ? 1 : 0;
     }
-    return timed_out ? 124 : code < 0 ? 1 : code;
+    return timed_out ? 124 : !got ? 1 : code;
 }
 
 /* ------------------------------------------------------------------ render */

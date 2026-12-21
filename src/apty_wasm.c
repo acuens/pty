@@ -1,7 +1,13 @@
 /* apty_wasm.c - the parser and the screen as a WebAssembly module with no import: a small heap on
  * memory.grow, and a flat interface of numbers and pointers into the exported memory. A row is
  * cols apty_cell records of four little-endian uint32 (cp, fg, bg, attrs | link_id << 16), read
- * in place with a Uint32Array. Built only for wasm32 (./build.sh wasm). */
+ * in place with a Uint32Array. Built only for wasm32 (./build.sh wasm).
+ *
+ * The answers the screen owes the program (DSR, DA, DECRQM, ...) wait in a queue of REPLY_MAX
+ * bytes, allocated with the screen, until apty_wasm_take_reply. Only whole answers go in: one
+ * that does not fit is dropped whole, never cut, and that apty_wasm_feed returns APTY_ERR_LIMIT;
+ * the answers queued before it stay whole, the screen is fine, and the next feed starts over (take
+ * the answers after every feed). */
 #include "apty_internal.h"
 
 #if defined(__wasm__)
@@ -84,16 +90,24 @@ void apty__sys_free(void *p)
 
 /* ------------------------------------------------------------------ the interface */
 
+#define REPLY_MAX 4096
+
 typedef struct wscreen {
     apty_screen *s;
     uint32_t rlen;
-    char reply[1024];
+    uint32_t dropped; /* an answer did not fit during this feed */
+    char reply[REPLY_MAX];
 } wscreen;
 
 static void on_reply(void *user, const char *d, size_t n)
 {
     wscreen *w = (wscreen *)user;
-    while (n-- && w->rlen < sizeof w->reply) w->reply[w->rlen++] = *d++;
+    if (n > sizeof w->reply - w->rlen) { /* whole answers or none */
+        w->dropped = 1;
+        return;
+    }
+    APTY_MEMCPY(w->reply + w->rlen, d, n);
+    w->rlen += (uint32_t)n;
 }
 
 const char *apty_wasm_version(void) { return APTY_VERSION; }
@@ -116,6 +130,7 @@ wscreen *apty_wasm_screen_new(uint32_t cols, uint32_t rows, uint32_t scrollback)
     o.reply = on_reply;
     o.user = w;
     w->rlen = 0;
+    w->dropped = 0;
     if (apty_screen_new(&o, &w->s) != APTY_OK) {
         apty__free(w);
         return 0;
@@ -130,11 +145,13 @@ void apty_wasm_screen_free(wscreen *w)
     apty__free(w);
 }
 
+/* APTY_OK, or APTY_ERR_LIMIT when an answer was dropped because the queue was full */
 int32_t apty_wasm_feed(wscreen *w, const uint8_t *data, uint32_t len)
 {
     if (!w) return APTY_ERR_ARG;
+    w->dropped = 0;
     apty_screen_feed(w->s, data, len);
-    return APTY_OK;
+    return w->dropped ? APTY_ERR_LIMIT : APTY_OK;
 }
 
 int32_t apty_wasm_resize(wscreen *w, uint32_t cols, uint32_t rows)

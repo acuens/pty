@@ -7,7 +7,10 @@
                                    Object / POSIX rules in the code, no PowerShell, ASCII and LF
     audit.py --workflows .github/workflows
     audit.py --privacy . [--any-author]
+    audit.py --sections OBJ --os macos|linux|windows [--via otool|size]
+                                   apty_wcwidth.o built for another system: its code and tables counted as there
 """
+import glob
 import os
 import re
 import subprocess
@@ -91,15 +94,73 @@ CONPTY = ("CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole")
 LIB_OBJS = {"apty_util.o", "apty_wcwidth.o", "apty_vt.o", "apty_screen.o", "apty_self.o", "apty_win.o", "apty_posix.o"}
 
 
-def section_bytes(obj):
-    sz = tool("size", "llvm-size")
-    rc, out, _ = run(sz, "-A", obj)
-    total = 0
+MACHO_SECT = re.compile(r"^__(text|const|cstring|literal\w*|data)$")
+MACHO_SEGS = ("__TEXT", "__DATA_CONST", "__DATA")
+GNU_SECT = re.compile(r"^\.(text|rdata|rodata|data)")
+
+
+def llvm_tool(*names):
+    """a tool on PATH, else in Debian's and Ubuntu's /usr/lib/llvm-*/bin"""
+    t = tool(*names)
+    if t:
+        return t
+    for n in names:
+        for p in sorted(glob.glob("/usr/lib/llvm-*/bin/" + n), reverse=True):
+            if os.access(p, os.X_OK):
+                return p
+    return None
+
+
+def section_bytes(obj, osname, via=None):
+    """the code and constant data of one object: (bytes, how, True), or (None, why, found) when the tool failed
+    or saw no such section (found False: no tool for that format here). Never a silent 0. Mach-O: otool -l (Apple's
+    or llvm-otool), __text / __const / __cstring / __literal* / __data of __TEXT, __DATA_CONST, __DATA; else
+    llvm-size -A. ELF and COFF: size -A (llvm-size -A on a Mac, whose size has no -A), .text / .rdata / .rodata / .data."""
+    if osname == "macos" and via != "size":
+        ot = llvm_tool("otool", "llvm-otool")
+        if ot:
+            rc, out, err = run(ot, "-l", obj)
+            if rc != 0:
+                return None, "%s -l failed (exit %d): %s" % (ot, rc, (err or out).strip()[:200]), True
+            total = n = 0
+            for blk in re.split(r"(?m)^Section$", out)[1:]:
+                f = dict(re.findall(r"(?m)^\s*(sectname|segname|size)\s+(\S+)", re.split(r"(?m)^Load command", blk)[0]))
+                if MACHO_SECT.match(f.get("sectname", "")) and f.get("segname") in MACHO_SEGS and f.get("size", "").startswith("0x"):
+                    total += int(f["size"], 16)
+                    n += 1
+            how = "%s -l, %d sections" % (os.path.basename(ot), n)
+            return (total, how, True) if n else (None, how + ": no __text, __const, __cstring, __literal or __data", True)
+        if via == "otool":
+            return None, "no otool or llvm-otool", False
+    if osname == "macos" or sys.platform == "darwin":
+        sz = llvm_tool("llvm-size")
+    else:
+        sz = tool("size", "llvm-size")
+    if not sz:
+        return None, "no size tool for this object here", False
+    rc, out, err = run(sz, "-A", obj)
+    if rc != 0:
+        return None, "%s -A failed (exit %d): %s" % (sz, rc, (err or out).strip()[:200]), True
+    total = n = 0
     for line in out.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and re.match(r"^\.(text|rdata|rodata|data)", parts[0]) and parts[1].isdigit():
+        if len(parts) >= 2 and parts[1].isdigit() and (GNU_SECT.match(parts[0]) or MACHO_SECT.match(parts[0])):
             total += int(parts[1])
-    return total
+            n += 1
+    how = "%s -A, %d sections" % (os.path.basename(sz), n)
+    return (total, how, True) if n else (None, how + ": no code or data section", True)
+
+
+def audit_sections(obj, osname, via):
+    """apty_wcwidth.o for another system, counted as audit_binaries counts it there"""
+    n, how, found = section_bytes(obj, osname, via)
+    if not found:
+        print("audit sections: %s (%s): skipped, %s" % (obj, osname, how))
+        return
+    if check(n is not None, "sections: %s (%s): %s" % (obj, osname, how)):
+        check(0 < n < 3072, "sections: %s (%s): %d bytes of code and tables, limit 3072 (%s)" % (obj, osname, n, how))
+        if not FAILS:
+            print("audit sections: %s (%s): %d B of code and tables, under 3072 (%s)" % (obj, osname, n, how))
 
 
 def audit_binaries(d, osname, cli_max, glibc_max):
@@ -159,9 +220,10 @@ def audit_binaries(d, osname, cli_max, glibc_max):
         notes.append("libacuens_pty.a: %d objects, all apty_*.o, no CLI or WASM glue; %d global symbols, all apty_, no main" % (len(members), len(syms)))
     wobj = os.path.join(d, "obj", "apty_wcwidth.o")
     if os.path.isfile(wobj):
-        n = section_bytes(wobj)
-        check(0 < n < 3072, "binaries: apty_wcwidth code and tables are %d bytes (< 3 KB)" % n)
-        notes.append("apty_wcwidth: %d B of code and tables" % n)
+        n, how, _ = section_bytes(wobj, osname)
+        if check(n is not None, "binaries: apty_wcwidth.o: %s" % how):
+            check(0 < n < 3072, "binaries: apty_wcwidth code and tables are %d bytes, limit 3072 (%s)" % (n, how))
+            notes.append("apty_wcwidth: %d B of code and tables (%s)" % (n, how))
     if not FAILS:
         print("audit binaries (%s): %s" % (osname, "; ".join(notes)))
 
@@ -223,8 +285,8 @@ LAYOUT = ["LICENSE", "README.md", "README_CN.md", "CHANGELOG.md", "AGENTS.md", "
           ".github/workflows/ci.yml", ".github/workflows/release.yml", "docs/ARCHITECTURE.md", "skills/acuens-pty/SKILL.md", "include/acuens_pty.h",
           "src/apty_internal.h", "src/apty_win.c", "src/apty_posix.c", "src/apty_cli.c", "test/test_pty.c", "test/embed_test.c", "test/cli_test.py",
           "test/wasm_test.mjs", "test/audit.py"] + CORE
-POSIX_H = {"errno.h", "fcntl.h", "poll.h", "signal.h", "stdlib.h", "sys/ioctl.h", "sys/types.h", "sys/wait.h", "termios.h", "time.h", "unistd.h",
-           "sys/syscall.h"}
+POSIX_H = {"errno.h", "fcntl.h", "poll.h", "signal.h", "stdlib.h", "sys/ioctl.h", "sys/stat.h", "sys/types.h", "sys/wait.h", "termios.h", "time.h",
+           "unistd.h", "sys/syscall.h"}
 ALLOWED = {
     "include/acuens_pty.h": {"stddef.h", "stdint.h"},
     "src/apty_internal.h": {"acuens_pty.h"},
@@ -348,12 +410,21 @@ def audit_source(root):
         check(ok, "source: apty_win.c: " + what)
     p = code_only(read(os.path.join(root, "src/apty_posix.c")).decode())
     pt = read(os.path.join(root, "src/apty_posix.c")).decode()
+    in_child = func_body(p, "child") + func_body(p, "close_from") + func_body(p, "report")
     rules = [
         ("posix_openpt(O_RDWR | O_NOCTTY)" in p and "grantpt(" in p and "unlockpt(" in p and "ptsname_r(" in p and "TIOCPTYGNAME" in p,
          "posix_openpt, grantpt, unlockpt, ptsname_r / TIOCPTYGNAME"),
-        (in_order(func_body(p, "child"), "setsid()", "TIOCSCTTY", "dup2(slave, 0)", "close_from(", "chdir(", "environ = envp", "execvp("),
-         "the child: setsid, TIOCSCTTY, dup2, close the rest, chdir, environment, execvp"),
-        ("FD_CLOEXEC" in p and "_exit(127)" in p and "pipe(ep)" in p, "an O_CLOEXEC pipe carries the exec error, _exit(127)"),
+        (in_order(func_body(p, "child"), "setsid()", "TIOCSCTTY", "dup2(slave, 0)", "close_from(4, max_fd)", "chdir(", "execve(exe, argv, envp)"),
+         "the child: setsid, TIOCSCTTY, dup2, close the rest, chdir, execve with the environment built before fork"),
+        (in_child and not re.search(r"\b(sysconf|malloc|calloc|realloc|free|apty__alloc|apty__free|execvp|execlp|execl|getenv|setenv|putenv|printf|"
+                                    r"fprintf|snprintf|strerror|exit)\s*\(|\benviron\b", in_child),
+         "the child calls no sysconf, allocator, execvp, getenv, stdio or exit and leaves environ alone"),
+        (in_order(func_body(p, "apty_spawn"), "sysconf(_SC_OPEN_MAX)", "find_program(", "fork()") and "S_ISREG(" in func_body(p, "find_program"),
+         "sysconf(_SC_OPEN_MAX) and the PATH search (execvp's rules) before fork"),
+        ("_exit(127)" in p and "syscall(SYS_pipe2, ep, O_CLOEXEC) < 0) goto fail" in p and
+         "pipe(ep) < 0 || set_cloexec(ep[0]) < 0 || set_cloexec(ep[1]) < 0) goto fail" in p and "F_GETFD" in func_body(p, "set_cloexec") and
+         len(re.findall(r"\bset_cloexec\(", p)) - 1 == len(re.findall(r"\bset_cloexec\([^()]*\) < 0", p)),
+         "the exec error pipe: pipe2 with O_CLOEXEC on Linux, pipe and a checked FD_CLOEXEC on macOS, every set_cloexec checked, _exit(127)"),
         ("kill(-p->pid" in p and "errno == EIO" in p and "WNOHANG" in p and "poll(" in p, "signals to the process group, EIO is the end, poll + WNOHANG"),
         ("SIGPIPE" in p and "SIGTSTP" in p and "SIGCHLD" in p and "SIG_DFL" in p, "default signals in the child"),
         ('"TERM=xterm-256color"' in pt and '"COLORTERM=truecolor"' in pt, "TERM / COLORTERM defaults"),
@@ -385,8 +456,9 @@ def audit_source(root):
         print("audit source: layout of %d files; the public header includes stddef.h and stdint.h only, shows no OS type, has the whole API "
               "and every status; the core (%d files) includes apty_internal.h only and calls no C library or OS function; LoadLibrary / "
               "GetProcAddress only in apty_win.c; ConPTY from GetProcAddress, KILL_ON_JOB_CLOSE without breakaway, the job before "
-              "ResumeThread, no INHERIT_CURSOR, an overlapped pipe, the close order; posix_openpt without libutil, the child's order, "
-              "the exec error pipe, process groups, EIO; no math.h, openpty, _GNU_SOURCE, third-party header, -lutil, -lm or "
+              "ResumeThread, no INHERIT_CURSOR, an overlapped pipe, the close order; posix_openpt without libutil, the child's order and "
+              "async-signal-safe calls up to execve (sysconf and the PATH search before fork), the close-on-exec error pipe (pipe2 on Linux, "
+              "a checked FD_CLOEXEC on macOS), process groups, EIO; no math.h, openpty, _GNU_SOURCE, third-party header, -lutil, -lm or "
               "-lpthread; no PowerShell anywhere; Bash 3.2-safe build.sh that installs nothing; ASCII sources, UTF-8 docs, LF (%d checks)"
               % (len(LAYOUT), len(CORE), n))
 
@@ -603,6 +675,8 @@ def main(argv):
         audit_workflows(get("--workflows"))
     if "--privacy" in a:
         audit_privacy(get("--privacy"), "--any-author" in a)
+    if "--sections" in a:
+        audit_sections(get("--sections"), get("--os"), get("--via"))
     if FAILS:
         print("audit: %d failures" % len(FAILS))
         return 1

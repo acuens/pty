@@ -1,6 +1,12 @@
 /* apty_posix.c - Linux and macOS: posix_openpt (no libutil), a new session and process group for
- * the program, exec errors reported through an O_CLOEXEC pipe, EIO from the master read as the end
- * of output, and the termios helpers. Links libc only. */
+ * the program, exec errors reported through a close-on-exec pipe (pipe2 with O_CLOEXEC on Linux,
+ * pipe and a checked FD_CLOEXEC on macOS), EIO from the master read as the end of output, and the
+ * termios helpers. Links libc only.
+ *
+ * Everything that allocates or may lock (the environment, the PATH search, sysconf) happens before
+ * fork. The child then calls only async-signal-safe functions (sigaction, sigprocmask, setsid,
+ * fcntl, dup2, close, chdir, write, _exit, execve) and two plain system calls besides:
+ * ioctl(TIOCSCTTY) and, on Linux, syscall(SYS_close_range). */
 #ifndef _WIN32
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
@@ -14,6 +20,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -98,17 +105,82 @@ static char **env_list(const apty_spawn_opts *o, int *rc)
 
 /* ------------------------------------------------------------------ spawn */
 
-static void set_cloexec(int fd) { fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC); }
-
-static void close_from(int lo)
+static int set_cloexec(int fd)
 {
-    long max = sysconf(_SC_OPEN_MAX);
+    int f = fcntl(fd, F_GETFD);
+    if (f < 0 || fcntl(fd, F_SETFD, f | FD_CLOEXEC) < 0) return -1;
+    return 0;
+}
+
+/* in the child: every descriptor from lo up; close_range on Linux, else up to max_fd, which the
+ * parent took from sysconf before fork */
+static void close_from(int lo, int max_fd)
+{
     int fd;
 #if defined(__linux__) && defined(SYS_close_range)
     if (syscall(SYS_close_range, (unsigned)lo, ~0u, 0u) == 0) return;
 #endif
-    if (max < 0 || max > 65536) max = 65536;
-    for (fd = lo; fd < max; fd++) close(fd);
+    for (fd = lo; fd < max_fd; fd++) close(fd);
+}
+
+/* the file execve runs, found before fork as execvp would find it: argv[0] itself when it has a
+ * slash; else the first executable regular file of that name in the PATH of the program's
+ * environment (else this process's PATH, else /bin:/usr/bin), an empty entry being the working
+ * directory. Relative names are checked from cwd, where the child goes before execve. NULL and
+ * *err (ENOENT, EACCES when one was found but not executable, ENOMEM) when there is none. */
+static char *find_program(const char *file, char *const *envp, const char *cwd, int *err)
+{
+    const char *path = 0, *dir, *end;
+    size_t nf = apty__strlen(file), nc = cwd ? apty__strlen(cwd) : 0, i, pre;
+    char *buf, *cand;
+    int denied = 0;
+    for (i = 0; i < nf && file[i] != '/'; i++) {}
+    if (i < nf) {
+        buf = (char *)apty__alloc(nf + 1u);
+        if (buf) APTY_MEMCPY(buf, file, nf + 1u);
+        else *err = ENOMEM;
+        return buf;
+    }
+    for (i = 0; envp[i] && !path; i++)
+        if (envp[i][0] == 'P' && envp[i][1] == 'A' && envp[i][2] == 'T' && envp[i][3] == 'H' && envp[i][4] == '=') path = envp[i] + 5;
+    if (!path) path = getenv("PATH");
+    if (!path) path = "/bin:/usr/bin";
+    pre = nc + 1u; /* cwd and a slash before each candidate, for the checks */
+    buf = (char *)apty__alloc(pre + apty__strlen(path) + nf + 2u);
+    if (!buf) {
+        *err = ENOMEM;
+        return 0;
+    }
+    if (nc) APTY_MEMCPY(buf, cwd, nc);
+    buf[nc] = '/';
+    cand = buf + pre;
+    for (dir = path;; dir = end + 1) {
+        struct stat st;
+        size_t nd;
+        for (end = dir; *end && *end != ':'; end++) {}
+        nd = (size_t)(end - dir);
+        if (nd) {
+            APTY_MEMCPY(cand, dir, nd);
+            cand[nd++] = '/';
+        }
+        APTY_MEMCPY(cand + nd, file, nf + 1u);
+        {
+            const char *at = cand[0] == '/' || !nc ? cand : buf;
+            if (stat(at, &st) == 0) {
+                if (S_ISREG(st.st_mode) && access(at, X_OK) == 0) {
+                    APTY_MEMMOVE(buf, cand, nd + nf + 1u);
+                    return buf;
+                }
+                denied = 1;
+            } else if (errno == EACCES) {
+                denied = 1;
+            }
+        }
+        if (!*end) break;
+    }
+    apty__free(buf);
+    *err = denied ? EACCES : ENOENT;
+    return 0;
 }
 
 static void report(int fd, int e)
@@ -124,8 +196,8 @@ static void report(int fd, int e)
     _exit(127);
 }
 
-/* the child: async-signal-safe calls only up to exec */
-static void child(int master, int slave, int err, const char *cwd, char *const *argv, char **envp)
+/* the child: async-signal-safe calls (and ioctl, close_range) only, up to execve */
+static void child(int master, int slave, int err, const char *cwd, const char *exe, char *const *argv, char *const *envp, int max_fd)
 {
     static const int sigs[] = {SIGPIPE, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGCHLD, SIGHUP, SIGTTIN, SIGTTOU, SIGWINCH, SIGALRM,
                                SIGUSR1, SIGUSR2};
@@ -148,15 +220,14 @@ static void child(int master, int slave, int err, const char *cwd, char *const *
         if (master == 3) master = -1;
         if (dup2(err, 3) < 0) report(err, errno);
         err = 3;
-        set_cloexec(3);
+        if (set_cloexec(3) < 0) report(err, errno);
     }
     if (dup2(slave, 0) < 0 || dup2(slave, 1) < 0 || dup2(slave, 2) < 0) report(err, errno);
     for (i = 0; i < 3; i++) fcntl((int)i, F_SETFD, 0); /* dup2 onto itself keeps O_CLOEXEC */
     (void)master;
-    close_from(4);
+    close_from(4, max_fd);
     if (cwd && chdir(cwd) < 0) report(err, errno);
-    environ = envp;
-    execvp(argv[0], argv);
+    execve(exe, argv, envp);
     report(err, errno);
 }
 
@@ -173,8 +244,9 @@ static int map_errno(int e)
 int apty_spawn(const apty_spawn_opts *o, apty_proc **out, int *os_error)
 {
     apty_proc *p;
-    char **envp, name[128];
+    char **envp, *exe = 0, name[128];
     int master = -1, slave = -1, ep[2] = {-1, -1}, rc = APTY_ERR_IO, e = 0, got = 0;
+    long max_fd = sysconf(_SC_OPEN_MAX);
     struct winsize ws;
     sigset_t all, old;
     pid_t pid;
@@ -193,10 +265,18 @@ int apty_spawn(const apty_spawn_opts *o, apty_proc **out, int *os_error)
         apty__free(p);
         return rc;
     }
+    exe = find_program(o->argv[0], envp, o->cwd, &e);
+    if (!exe) {
+        apty__free(envp);
+        apty__free(p);
+        if (os_error) *os_error = e;
+        return map_errno(e);
+    }
+    if (max_fd < 0 || max_fd > 65536) max_fd = 65536; /* indeterminate: as many as we look at */
+    if (max_fd < 4) max_fd = 4;
     rc = APTY_ERR_IO;
     master = posix_openpt(O_RDWR | O_NOCTTY);
-    if (master < 0) goto fail;
-    set_cloexec(master);
+    if (master < 0 || set_cloexec(master) < 0) goto fail;
     if (fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK) < 0 || grantpt(master) < 0 || unlockpt(master) < 0) goto fail;
 #if defined(__APPLE__)
     if (ioctl(master, TIOCPTYGNAME, name) < 0) goto fail;
@@ -210,13 +290,15 @@ int apty_spawn(const apty_spawn_opts *o, apty_proc **out, int *os_error)
     /* opened here so the master never reads EIO before the child has the slave */
     slave = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (slave < 0) goto fail;
-    if (pipe(ep) < 0) goto fail;
-    set_cloexec(ep[0]);
-    set_cloexec(ep[1]);
+#if defined(__linux__) && defined(SYS_pipe2)
+    if (syscall(SYS_pipe2, ep, O_CLOEXEC) < 0) goto fail; /* close-on-exec from the start: no other thread's fork sees it open */
+#else
+    if (pipe(ep) < 0 || set_cloexec(ep[0]) < 0 || set_cloexec(ep[1]) < 0) goto fail;
+#endif
     sigfillset(&all);
     sigprocmask(SIG_SETMASK, &all, &old);
     pid = fork();
-    if (pid == 0) child(master, slave, ep[1], o->cwd, (char *const *)o->argv, envp);
+    if (pid == 0) child(master, slave, ep[1], o->cwd, exe, (char *const *)o->argv, envp, (int)max_fd);
     e = errno;
     sigprocmask(SIG_SETMASK, &old, 0);
     if (pid < 0) {
@@ -237,6 +319,8 @@ int apty_spawn(const apty_spawn_opts *o, apty_proc **out, int *os_error)
     ep[0] = -1;
     apty__free(envp);
     envp = 0;
+    apty__free(exe);
+    exe = 0;
     if (got == (int)sizeof e) { /* exec or chdir failed: the child has exited with 127 */
         while (waitpid(pid, 0, 0) < 0 && errno == EINTR) {}
         close(master);
@@ -256,6 +340,7 @@ fail:
     if (ep[0] >= 0) close(ep[0]);
     if (ep[1] >= 0) close(ep[1]);
     apty__free(envp);
+    apty__free(exe);
     apty__free(p);
     return e == ENOMEM ? APTY_ERR_NOMEM : rc;
 }

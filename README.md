@@ -2,7 +2,7 @@
 
 Pseudo terminals with process-tree control, and a VT100 / xterm parser with a virtual screen, in
 pure C99 with no third-party code. One static library, one header, one command-line program of
-about 75 KB, and the parser and the screen as a WebAssembly module of about 21 KB with no import.
+about 75 KB, and the parser and the screen as a WebAssembly module of about 23 KB with no import.
 
 It is the bottom layer of the Acuens terminal stack (`pty -> sh -> term`) and the engine under the
 terminals of acuens/files, acuens/ssh, acuens/dock, acuens/vm and the browser.
@@ -86,6 +86,9 @@ const row = new Uint32Array(w.memory.buffer, w.apty_wasm_row_ptr(h, 0), 80 * 4);
 ```
 
 `apty_wasm_take_reply` hands over the answers owed to the remote program (an SSH channel, a VM).
+The module queues up to 4,096 bytes of them, whole answers only: one that does not fit is dropped
+whole, never cut, and that `apty_wasm_feed` returns `APTY_ERR_LIMIT` (-9); the answers queued before
+it and the screen are intact. Take the answers after every feed.
 
 ## Guarantees
 
@@ -94,6 +97,14 @@ const row = new Uint32Array(w.memory.buffer, w.apty_wasm_row_ptr(h, 0), 80 * 4);
   to the process group. On Windows the tree also dies when the host itself is killed.
 - `apty_close` never hangs on a full pipe: on Windows the job ends, the read is cancelled and our
   pipe ends close before `ClosePseudoConsole` (tested with 9 MiB of unread output: well under a second).
+- A program's last frame arrives whole, then the end of output, then its exit code. On Windows the
+  pseudo console is closed after the exit with a 64 KiB read waiting and the pipe's 128 KiB free
+  (192 KiB for conhost's last frame): Windows 10 1809 to Windows 11 23H2 need that room, as their
+  `ClosePseudoConsole` waits for conhost; from Windows 11 24H2 (build 26100) it returns at once.
+- The output may end before the exit status shows (Linux closes the terminal first; a program may
+  close it and go on): `exec` and `run` wait for the real exit code, until their timeout.
+- OSC 8: up to 64 different URIs at a time (`APTY_SCREEN_LINKS`). A link id in use by any cell, pen
+  or saved cursor keeps its URI; a new URI past that gets no link instead of changing an old one.
 - Every input to the parser and the screen is bounded: malformed UTF-8, overlong CSI / OSC / DCS,
   random control bytes and resizes in between keep the cursor inside and wide characters whole
   (10,000 mutated inputs per test run).

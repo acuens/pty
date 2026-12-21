@@ -168,7 +168,7 @@ typedef struct apty_cell {
     uint32_t cp;      /* code point; 0 blank (never written or erased); 0 also in a WIDE_TRAIL cell */
     uint32_t fg, bg;  /* APTY_COLOR_* */
     uint16_t attrs;   /* APTY_ATTR_* */
-    uint16_t link_id; /* OSC 8 hyperlink (apty_screen_link), 0 none */
+    uint16_t link_id; /* OSC 8 hyperlink (apty_screen_link), 0 none; see APTY_SCREEN_LINKS */
 } apty_cell;          /* 16 bytes: four little-endian uint32 words in wasm32 */
 
 #define APTY_COLOR_DEFAULT 0u
@@ -247,6 +247,11 @@ uint32_t apty_screen_modes(const apty_screen *s);
 const char *apty_screen_title(const apty_screen *s);              /* OSC 0 / 2, valid UTF-8, "" none */
 const char *apty_screen_cwd(const apty_screen *s);                /* OSC 7 URI, "" none */
 const char *apty_screen_link(const apty_screen *s, uint16_t id);  /* OSC 8 URI, NULL none */
+/* OSC 8: up to APTY_SCREEN_LINKS different URIs at a time. A link id stays with its URI while any
+ * cell of the screens or the scrollback, the pen or a saved cursor holds it; an id no one holds is
+ * reused. A new URI when every id is held gets no link (link_id 0): an existing cell never changes
+ * its target. */
+#define APTY_SCREEN_LINKS 64
 int apty_screen_is_dirty(const apty_screen *s, uint16_t row);
 void apty_screen_clear_dirty(apty_screen *s);
 

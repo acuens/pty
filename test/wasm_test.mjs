@@ -97,6 +97,25 @@ check(w.apty_wasm_resize(whole, 8, 2) === 0 && w.apty_wasm_cols(whole) === 8 && 
 w.apty_wasm_screen_free(whole);
 w.apty_wasm_screen_free(bytewise);
 
+// answers stay whole: 100 queries at once (1,100 bytes of answers) as one at a time; 500 (5,500 bytes)
+// overflow the 4,096-byte queue: APTY_ERR_LIMIT, only whole answers kept, and the next feed is fine
+const APTY_ERR_LIMIT = -9, q = w.apty_wasm_screen_new(20, 5, 0), ask = "\x1b[?2026$p", answer = "\x1b[?2026;2$y";
+check(feed(q, ask.repeat(100)) === 0, "100 DECRQM queries in one feed: APTY_OK");
+const hundred = reply(q);
+let oneByOne = "";
+for (let i = 0; i < 100; i++) {
+  feed(q, ask);
+  oneByOne += reply(q);
+}
+check(hundred.length === 1100 && hundred === answer.repeat(100) && hundred === oneByOne, "100 answers (1,100 bytes) whole, the same as one at a time");
+check(feed(q, ask.repeat(500)) === APTY_ERR_LIMIT, "500 queries (5,500 bytes of answers) in one feed: APTY_ERR_LIMIT (-9)");
+const kept = reply(q);
+check(kept.length > 0 && kept.length % 11 === 0 && kept === answer.repeat(kept.length / 11) && !kept.endsWith("\x1b") &&
+  kept.length + 11 > 4096, `the queue keeps only whole answers (${kept.length} bytes, ${kept.length / 11} answers), no stray ESC`);
+check(feed(q, ask) === 0 && reply(q) === answer && w.apty_wasm_take_reply(q, 0, 0) === 0, "after taking the answers the next feed is APTY_OK again");
+check(feed(q, "\x1b[2;3Hok") === 0 && textOf(q) === "\n  ok\n", "the screen goes on as before");
+w.apty_wasm_screen_free(q);
+
 // memory is given back: a hundred screens later the heap is reused
 w.apty_wasm_screen_free(w.apty_wasm_screen_new(80, 24, 1000));
 const before = w.memory.buffer.byteLength;
@@ -106,4 +125,4 @@ w.apty_wasm_screen_free(h);
 
 if (fails) process.exit(1);
 console.log(`wasm_test: PASS (${bytes.length} bytes, 0 imports, ${WebAssembly.Module.exports(mod).length} exports; colors, wide characters, title, ` +
-  `CPR / DA1 answers, ?1049, ?2026, dirty rows, byte-wise feeding, text export, resize, heap reuse in ${typeof Bun !== "undefined" ? "bun" : "node " + process.version})`);
+  `CPR / DA1 answers, whole answers and APTY_ERR_LIMIT past the 4,096-byte queue, ?1049, ?2026, dirty rows, byte-wise feeding, text export, resize, heap reuse in ${typeof Bun !== "undefined" ? "bun" : "node " + process.version})`);

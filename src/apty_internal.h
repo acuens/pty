@@ -19,6 +19,10 @@ void apty__free(void *p);
 void *apty__sys_alloc(size_t n);
 void apty__sys_free(void *p);
 
+/* ---- the screen (apty_screen.c): 1 when every OSC 8 link count matches the cells that hold it
+ * (the screens and the live scrollback) and no unused scrollback row holds one; for test_pty */
+int apty__screen_links_ok(const apty_screen *s);
+
 /* ---- small helpers (apty_util.c) */
 size_t apty__strlen(const char *s);
 int apty__utf8_put(uint32_t cp, char *out); /* 1..4 bytes; a surrogate or > U+10FFFF as U+FFFD */

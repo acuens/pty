@@ -7,7 +7,7 @@
 #define LEAD APTY_ATTR_WIDE_LEAD
 #define TRAIL APTY_ATTR_WIDE_TRAIL
 #define WIDE (APTY_ATTR_WIDE_LEAD | APTY_ATTR_WIDE_TRAIL)
-#define NLINKS 32
+#define NLINKS APTY_SCREEN_LINKS
 #define LINK_MAX 512
 #define TEXT_MAX 1024
 
@@ -39,6 +39,8 @@ struct apty_screen {
     apty_bell_fn bell;
     void *user;
     uint16_t link_next;
+    uint32_t link_ref[NLINKS]; /* cells of the screens and the live scrollback holding each link */
+    uint32_t link_cells;       /* all of them: 0 keeps the printing paths free of link work */
     char title[TEXT_MAX], cwd[TEXT_MAX];
     char links[NLINKS][LINK_MAX];
     apty__parser parser;
@@ -117,12 +119,42 @@ static void fill(apty_cell *c, unsigned n, apty_cell v)
     while (n--) *c++ = v;
 }
 
+/* OSC 8 link counts: cells about to be overwritten or dropped give theirs back (a blank holds none) */
+static void unref(apty_screen *s, const apty_cell *c, unsigned n)
+{
+    if (!s->link_cells) return;
+    for (; n--; c++)
+        if (c->link_id) {
+            s->link_ref[c->link_id - 1u]--;
+            s->link_cells--;
+        }
+}
+
+/* n cells about to be overwritten with link id (0 none); the printing paths call it only when a
+ * link is about (link_cells or the pen's) */
+static void relink(apty_screen *s, const apty_cell *c, unsigned n, unsigned id)
+{
+    unref(s, c, n);
+    if (id) {
+        s->link_ref[id - 1u] += n;
+        s->link_cells += n;
+    }
+}
+
+/* writes one cell of a live row, keeping the link counts */
+static void put_cell(apty_screen *s, apty_cell *dst, apty_cell v)
+{
+    if (s->link_cells | v.link_id) relink(s, dst, 1, v.link_id);
+    *dst = v;
+}
+
 /* erases cells a..b of row y (b < cols); a wide character cut in half loses its other half too */
 static void erase(apty_screen *s, unsigned y, unsigned a, unsigned b)
 {
     apty_cell *r = s->line[y], v = blank(s);
-    if (a > 0 && (r[a].attrs & TRAIL)) r[a - 1] = v;
-    if (b + 1u < s->cols && (r[b].attrs & LEAD)) r[b + 1] = v;
+    if (a > 0 && (r[a].attrs & TRAIL)) put_cell(s, &r[a - 1], v);
+    if (b + 1u < s->cols && (r[b].attrs & LEAD)) put_cell(s, &r[b + 1], v);
+    unref(s, r + a, b - a + 1u);
     fill(r + a, b - a + 1u, v);
     mark(s, y);
 }
@@ -176,6 +208,7 @@ static void scroll_up(apty_screen *s, unsigned top, unsigned bot, unsigned n, in
         }
         APTY_MEMMOVE(&s->line[top], &s->line[top + 1], (bot - top) * sizeof s->line[0]);
         s->line[bot] = gone;
+        unref(s, gone, s->cols); /* the evicted scrollback row, or the row scrolled away; an unused row holds no link */
         fill(gone, s->cols, v);
     }
     for (y = top; y <= bot; y++) mark(s, y);
@@ -190,6 +223,7 @@ static void scroll_down(apty_screen *s, unsigned top, unsigned bot, unsigned n)
         apty_cell *last = s->line[bot];
         APTY_MEMMOVE(&s->line[top + 1], &s->line[top], (bot - top) * sizeof s->line[0]);
         s->line[top] = last;
+        unref(s, last, s->cols);
         fill(last, s->cols, v);
     }
     for (y = top; y <= bot; y++) mark(s, y);
@@ -242,6 +276,7 @@ static void insert_cells(apty_screen *s, unsigned n)
     apty_cell *r = s->line[s->y];
     unsigned x = s->x;
     if (n > s->cols - x) n = s->cols - x;
+    unref(s, r + s->cols - n, n); /* pushed off the right edge */
     APTY_MEMMOVE(r + x + n, r + x, (s->cols - x - n) * sizeof *r);
     fill(r + x, n, blank(s));
     fix_row(s, s->y);
@@ -252,6 +287,7 @@ static void delete_cells(apty_screen *s, unsigned n)
     apty_cell *r = s->line[s->y];
     unsigned x = s->x;
     if (n > s->cols - x) n = s->cols - x;
+    unref(s, r + x, n);
     APTY_MEMMOVE(r + x, r + x + n, (s->cols - x - n) * sizeof *r);
     fill(r + s->cols - n, n, blank(s));
     fix_row(s, s->y);
@@ -291,10 +327,11 @@ static void put(apty_screen *s, uint32_t cp)
     if (s->modes & APTY_MODE_INSERT) insert_cells(s, w);
     x = s->x;
     r = s->line[s->y];
-    if (x > 0 && (r[x].attrs & TRAIL)) r[x - 1] = blank(s);
-    if (x + w < s->cols && (r[x + w - 1u].attrs & LEAD)) r[x + w] = blank(s);
+    if (x > 0 && (r[x].attrs & TRAIL)) put_cell(s, &r[x - 1], blank(s));
+    if (x + w < s->cols && (r[x + w - 1u].attrs & LEAD)) put_cell(s, &r[x + w], blank(s));
     c = s->pen;
     c.cp = cp;
+    if (s->link_cells | c.link_id) relink(s, r + x, w, c.link_id);
     if (w == 2) {
         c.attrs = (uint16_t)(s->pen.attrs | LEAD);
         r[x] = c;
@@ -332,8 +369,9 @@ static void sc_print_ascii(void *ctx, const uint8_t *str, size_t n)
         k = s->cols - x;
         if (k > n) k = (unsigned)n;
         r = s->line[s->y];
-        if (x > 0 && (r[x].attrs & TRAIL)) r[x - 1] = blank(s);
-        if (x + k < s->cols && (r[x + k - 1u].attrs & LEAD)) r[x + k] = blank(s);
+        if (x > 0 && (r[x].attrs & TRAIL)) put_cell(s, &r[x - 1], blank(s));
+        if (x + k < s->cols && (r[x + k - 1u].attrs & LEAD)) put_cell(s, &r[x + k], blank(s));
+        if (s->link_cells | c.link_id) relink(s, r + x, k, c.link_id);
         for (i = 0; i < k; i++) {
             c.cp = str[i];
             r[x + i] = c;
@@ -766,7 +804,13 @@ static void sc_csi(void *ctx, const apty__parser *p, uint8_t f)
             erase(s, s->y, 0, s->x);
         } else if (a == 2) {
             erase_rows(s, 0, s->rows);
-        } else if (a == 3) {
+        } else if (a == 3) { /* the rows given up hold no link: an unused scrollback row never does */
+            uint32_t k;
+            for (k = 0; k < s->sb_count; k++) {
+                apty_cell *row = s->sb[(s->sb_head + k) % s->sb_cap];
+                unref(s, row, s->cols);
+                APTY_MEMSET(row, 0, s->cols * sizeof *row);
+            }
             s->sb_count = 0;
             s->sb_head = 0;
         }
@@ -853,6 +897,7 @@ static void sc_esc(void *ctx, const apty__parser *p, uint8_t f)
             unsigned y, x;
             for (y = 0; y < s->rows; y++) {
                 apty_cell *r = s->line[y];
+                unref(s, r, s->cols);
                 for (x = 0; x < s->cols; x++) {
                     APTY_MEMSET(&r[x], 0, sizeof r[x]);
                     r[x].cp = 'E';
@@ -902,20 +947,35 @@ static void sc_execute(void *ctx, uint8_t c)
     }
 }
 
+/* 1 when a pen still to be used holds link id */
+static int pen_holds(const apty_screen *s, unsigned id)
+{
+    return s->pen.link_id == id || (s->save_main.valid && s->save_main.pen.link_id == id) ||
+           (s->save_alt.valid && s->save_alt.pen.link_id == id);
+}
+
+/* the id of an OSC 8 URI: the one it has, else one no cell and no pen holds (taken in turn), else
+ * 0, no link: an id in use never changes its URI */
 static uint16_t link_slot(apty_screen *s, const uint8_t *uri, size_t n)
 {
     char tmp[LINK_MAX];
-    unsigned i;
+    unsigned i, k;
     apty__utf8_clean(tmp, sizeof tmp, uri, n);
+    if (!tmp[0]) return 0;
     for (i = 0; i < NLINKS; i++) {
         const char *a = s->links[i], *b = tmp;
         while (*a && *a == *b) a++, b++;
         if (s->links[i][0] && *a == *b) return (uint16_t)(i + 1u);
     }
-    i = s->link_next;
-    s->link_next = (uint16_t)((i + 1u) % NLINKS);
-    APTY_MEMCPY(s->links[i], tmp, sizeof tmp);
-    return (uint16_t)(i + 1u);
+    for (i = 0; i < NLINKS; i++) {
+        k = (s->link_next + i) % NLINKS;
+        if (s->link_ref[k] == 0 && !pen_holds(s, k + 1u)) {
+            s->link_next = (uint16_t)((k + 1u) % NLINKS);
+            APTY_MEMCPY(s->links[k], tmp, sizeof tmp);
+            return (uint16_t)(k + 1u);
+        }
+    }
+    return 0;
 }
 
 static void sc_osc(void *ctx, const uint8_t *d, size_t n)
@@ -935,7 +995,10 @@ static void sc_osc(void *ctx, const uint8_t *d, size_t n)
     } else if (code == 8) {
         size_t j = 0;
         while (j < n && d[j] != ';') j++;
-        if (j < n) s->pen.link_id = (j + 1u < n) ? link_slot(s, d + j + 1, n - j - 1u) : 0;
+        if (j < n) { /* the pen lets go of its link first: an id no cell holds may take the new URI */
+            s->pen.link_id = 0;
+            if (j + 1u < n) s->pen.link_id = link_slot(s, d + j + 1, n - j - 1u);
+        }
     }
     if (s->osc) s->osc(s->user, code, (const char *)d, n);
 }
@@ -1037,6 +1100,59 @@ static void copy_row(apty_cell *dst, const apty_cell *src, unsigned oldc, unsign
     if (n < newc) APTY_MEMSET(dst + n, 0, (newc - n) * sizeof *dst);
 }
 
+/* the live rows: both screens, then the scrollback; NULL past the end */
+static apty_cell *live_row(const apty_screen *s, uint32_t i)
+{
+    if (i < s->rows) return s->main_line[i];
+    i -= s->rows;
+    if (i < s->rows) return s->alt_line[i];
+    i -= s->rows;
+    return i < s->sb_count ? s->sb[(s->sb_head + i) % s->sb_cap] : 0;
+}
+
+static void links_recount(apty_screen *s)
+{
+    apty_cell *r;
+    uint32_t i;
+    APTY_MEMSET(s->link_ref, 0, sizeof s->link_ref);
+    s->link_cells = 0;
+    for (i = 0; (r = live_row(s, i)) != 0; i++) {
+        unsigned x;
+        for (x = 0; x < s->cols; x++)
+            if (r[x].link_id) {
+                s->link_ref[r[x].link_id - 1u]++;
+                s->link_cells++;
+            }
+    }
+}
+
+int apty__screen_links_ok(const apty_screen *s)
+{
+    uint32_t ref[NLINKS], i, k, all = 0;
+    apty_cell *r;
+    if (!s) return 0;
+    APTY_MEMSET(ref, 0, sizeof ref);
+    for (i = 0; (r = live_row(s, i)) != 0; i++) {
+        unsigned x;
+        for (x = 0; x < s->cols; x++) {
+            if (r[x].link_id > NLINKS) return 0;
+            if (r[x].link_id) {
+                ref[r[x].link_id - 1u]++;
+                all++;
+            }
+        }
+    }
+    for (k = s->sb_count; k < s->sb_cap; k++) {
+        unsigned x;
+        r = s->sb[(s->sb_head + k) % s->sb_cap];
+        for (x = 0; x < s->cols; x++)
+            if (r[x].link_id) return 0;
+    }
+    for (k = 0; k < NLINKS; k++)
+        if (ref[k] != s->link_ref[k] || (ref[k] && !s->links[k][0])) return 0;
+    return all == s->link_cells;
+}
+
 static void clamp_saved(saved_cursor *c, unsigned shift, unsigned cols, unsigned rows)
 {
     c->y = (uint16_t)(c->y >= shift ? c->y - shift : 0u);
@@ -1093,6 +1209,7 @@ int apty_screen_resize(apty_screen *s, uint16_t cols, uint16_t rows)
     s->top = 0;
     s->bot = (uint16_t)(rows - 1u);
     s->wrap = 0;
+    links_recount(s); /* cells cut off at the right or the top give their links back */
     mark_all(s);
     return APTY_OK;
 }
