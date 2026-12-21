@@ -1,0 +1,6 @@
+-std=c99
+-Iinclude
+-Isrc
+-Wall
+-Wextra
+-Wpedantic

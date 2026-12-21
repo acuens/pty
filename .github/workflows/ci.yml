@@ -1,0 +1,123 @@
+name: CI
+
+# Runs only when started by hand (Actions > CI > Run workflow, or
+# `gh workflow run ci.yml --ref main`). Pushes, pull requests and tags start
+# nothing, so no run uses minutes unasked.
+#
+# Nothing is installed: every step uses the compilers, Python and Node.js that
+# the runner image already has, through bash on every system.
+#
+# Linux: the CLI and the library with GCC; the WASM module with the image's
+# Clang (wasm32, no import); test_pty (VT and screen known answers, real POSIX
+# pseudo terminals, the orphaned-grandchild and flood checks, allocation
+# failures, mutation fuzzing) also under ASan + UBSan + LSan and Clang's
+# trapping UBSan; the archive embedded; the CLI contract with GCC and Clang
+# outputs compared byte for byte; the WASM module in Node.js; the benchmark and
+# every audit gate; then the same build and tests with Clang. With
+# all_platforms, macOS (Apple silicon) and Windows (ConPTY, the image's
+# MinGW-w64 GCC) build, test and audit too (gh workflow run ci.yml -f all_platforms=true).
+on:
+  workflow_dispatch:
+    inputs:
+      all_platforms:
+        description: Also build, test and audit on macOS and Windows
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Linux (GCC and Clang, sanitizers, WASM, bench, audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The image's toolchain (nothing installed)
+        run: |
+          gcc --version | head -n 1
+          clang --version | head -n 1
+          python3 --version
+          node --version
+
+      - name: Build the CLI and the library (GCC)
+        run: ./build.sh build
+
+      - name: The WASM module (wasm32, freestanding, no import)
+        run: ./build.sh wasm
+
+      - name: Tests (VT, screen, POSIX PTY, orphans, flood, allocation failures, fuzz, sanitizers, embedding, CLI contract, WASM)
+        run: ./build.sh test
+
+      - name: Benchmark (shared runners, informative)
+        continue-on-error: true
+        run: ./build.sh bench
+
+      - name: Audit (binaries, wasm, source, workflows, privacy, arm64)
+        env:
+          AUDIT_IDENTITY: 0
+        run: ./build.sh audit
+
+      - name: The same with Clang
+        env:
+          CC: clang
+        run: |
+          rm -rf build/obj build/*.a build/acuens-pty
+          ./build.sh build
+          SANITIZE=0 ./build.sh test
+          ./build.sh audit binaries
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acuens-pty-vt-wasm
+          path: build/acuens-pty-vt.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  other:
+    name: Build and test on ${{ matrix.os }}
+    needs: linux
+    if: ${{ inputs.all_platforms }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The image's toolchain (nothing installed)
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then gcc --version | head -n 1; else cc --version | head -n 1; fi
+          python3 --version || python --version
+
+      - name: Build the CLI and the library
+        run: ./build.sh build
+
+      - name: Tests (VT, screen, ConPTY or POSIX PTY, orphans, flood, allocation failures, fuzz, embedding, CLI contract)
+        run: ./build.sh test
+
+      - name: Benchmark (shared runners, informative)
+        continue-on-error: true
+        run: ./build.sh bench
+
+      - name: Audit the program (size, imports, hardening, symbols, self-test), the source and arm64
+        run: |
+          ./build.sh audit binaries
+          ./build.sh audit source
+          ./build.sh audit arm64
