@@ -231,6 +231,7 @@ jobs:
       TAG: ${{ inputs.tag }}
       COMMIT: ${{ needs.tag.outputs.commit }}
       DRY_RUN: ${{ inputs.dry_run }}
+      PRIVATE: ${{ github.event.repository.private }}
       REPO: ${{ github.repository }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
@@ -280,7 +281,7 @@ jobs:
               echo
             fi
             echo "Built by GitHub Actions from the public source at \`$TAG\` (\`$COMMIT\`), [workflow run]($RUN_URL),"
-            echo "with a build provenance attestation from GitHub for each program, the WASM module and the source tarball."
+            if [ "$PRIVATE" != true ]; then echo "with a build provenance attestation from GitHub for each program, the WASM module and the source tarball."; fi
             echo
             echo "| File | Bytes | SHA-256 |"
             echo "| --- | ---: | --- |"
@@ -290,7 +291,7 @@ jobs:
             echo
             echo '```sh'
             echo "sha256sum -c SHA256SUMS.txt --ignore-missing"
-            echo "gh attestation verify acuens-pty-$TAG-linux-x86_64 --repo $REPO"
+            if [ "$PRIVATE" != true ]; then echo "gh attestation verify acuens-pty-$TAG-linux-x86_64 --repo $REPO"; fi
             echo "chmod +x acuens-pty-$TAG-linux-x86_64 && ./acuens-pty-$TAG-linux-x86_64 --selftest"
             echo '```'
             echo
@@ -306,7 +307,7 @@ jobs:
           chmod +x "acuens-pty-$TAG-linux-x86_64" "acuens-pty-$TAG-macos-arm64"
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && !github.event.repository.private }}
         with:
           subject-path: |
             dist/acuens-pty-${{ inputs.tag }}-linux-x86_64
