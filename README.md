@@ -2,7 +2,7 @@
 
 Pseudo terminals with process-tree control, and a VT100 / xterm parser with a virtual screen, in
 pure C99 with no third-party code. One static library, one header, one command-line program of
-about 75 KB, and the parser and the screen as a WebAssembly module of about 23 KB with no import.
+about 75 KB (100 KB on macOS), and the parser and the screen as a WebAssembly module of about 23 KB with no import.
 
 It is the bottom layer of the Acuens terminal stack (`pty -> sh -> term`) and the engine under the
 terminals of acuens/files, acuens/ssh, acuens/dock, acuens/vm and the browser.

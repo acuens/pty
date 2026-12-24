@@ -103,7 +103,8 @@ int apty_resize(apty_proc *p, uint16_t cols, uint16_t rows);
 int apty_signal(apty_proc *p, int sig);
 
 /* Waits up to timeout_ms (< 0: no limit) for the program to exit: APTY_OK and its exit code (128 +
- * the signal number when a signal ended it on POSIX), or APTY_TIMEOUT. */
+ * the signal number when a signal ended it on POSIX), or APTY_TIMEOUT. apty_read still gives what the
+ * program wrote; one that writes more than its terminal holds (some KiB) exits only once that is read. */
 int apty_wait(apty_proc *p, int timeout_ms, int *exit_code);
 /* Ends the program and every process it started (the Job Object, the process group); exit code 137. */
 int apty_kill(apty_proc *p);

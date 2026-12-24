@@ -1111,6 +1111,24 @@ static void test_pty(void)
         printf("pty: final frame of a program that exits at once: %lu bytes, EOF after %.1f ms, exit code %d\n", (unsigned long)bytes, t1 - t0, code);
         term_end(&t);
     }
+    /* waiting first and reading later: a macOS program cannot exit before its output is read */
+    {
+        int i, good = 0;
+        for (i = 0; i < 2; i++) {
+            av[0] = g_self;
+            av[1] = "--helper";
+            av[2] = "final-frame";
+            av[3] = "5";
+            av[4] = 0;
+            code = -1;
+            if (i > good || term_start(&t, av, 0, 0, 0) != APTY_OK) break; /* no wait without limit after a failed one */
+            if (apty_wait(t.p, i ? -1 : 10000, &code) == APTY_OK && code == 7 && apty_poll(t.p, 1000, &ev) == APTY_OK && (ev & APTY_POLL_READ) &&
+                term_wait(&t, 0, 5000) && strstr(text(t.s, APTY_DUMP_SCROLLBACK), "line 0000 of") && strstr(text(t.s, APTY_DUMP_SCROLLBACK), "FINAL-FRAME-OK"))
+                good++;
+            term_end(&t);
+        }
+        CHECK(good == 2, "apty_wait before any apty_read (10 s, then no limit): exit code 7, then the whole output, then EOF");
+    }
     /* the exit wakes apty_poll once, then it waits for the end of the output: no spinning */
     av[0] = g_self;
     av[1] = "--helper";

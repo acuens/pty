@@ -5,8 +5,8 @@ All notable user-facing changes to this project are documented here.
 ## v1.0.0
 
 - **Initial release**: pseudo terminals and a VT100 / xterm screen in pure C99 with no third-party
-  code: one static library, one header, a command-line program of about 75 KB and a WebAssembly
-  module of about 21 KB with no import, for Windows, Linux and macOS.
+  code: one static library, one header, a command-line program of about 75 KB (100 KB on
+  macOS) and a WebAssembly module of about 21 KB with no import, for Windows, Linux and macOS.
 - **Programs on a pseudo terminal with their whole tree under control**: Windows ConPTY in a Job
   Object (`KILL_ON_JOB_CLOSE`, the process assigned before it runs), Linux and macOS `posix_openpt`
   with a session and process group; killing or closing ends every grandchild, and closing never

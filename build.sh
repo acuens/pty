@@ -24,10 +24,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# the CLI's size in bytes, at most: Linux GCC, Windows GCC, Clang anywhere and macOS
+# the CLI's size in bytes, at most: Linux GCC, Windows GCC, Clang on both, macOS (arm64 pages are 16 KiB:
+# __TEXT 64 KiB, __DATA_CONST and __DATA 16 KiB each come to 98,304 before __LINKEDIT's 3 to 4 KiB)
 MAX_LINUX_GCC=78000
 MAX_WIN_GCC=88000
 MAX_CLANG=95000
+MAX_MACOS=105000
 MAX_WASM=28000
 MACOS_MIN=12.0
 GLIBC_MAX=2.34
@@ -122,7 +124,10 @@ link_flags() {
             f="$f -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack -s"
             if ! is_clang "$cc"; then f="$f -flto -flto-partition=one"; fi
             echo "$f" ;;
-        macos) echo "-flto -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,-dead_strip" ;;
+        macos) # no symbols from the start: strip would break the linker's own ad-hoc signature (1 KB), and
+               # codesign's replacement keeps 18,000 bytes of room for a certificate
+            f="-flto -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,-dead_strip"
+            echo "$f -Wl,-x -Wl,-S -Wl,-exported_symbol,_main" ;;
         windows)
             f="-static -s -Wl,--gc-sections -Wl,--dynamicbase -Wl,--nxcompat -Wl,--high-entropy-va -flto -municode"
             f="$f -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections"
@@ -136,7 +141,8 @@ link_flags() {
 }
 
 cli_max() {
-    if [ "$OS" = macos ] || is_clang "$1"; then echo $MAX_CLANG
+    if [ "$OS" = macos ]; then echo $MAX_MACOS
+    elif is_clang "$1"; then echo $MAX_CLANG
     elif [ "$OS" = windows ]; then echo $MAX_WIN_GCC
     else echo $MAX_LINUX_GCC; fi
 }
@@ -156,10 +162,6 @@ build_cli() {
     mkdir -p build
     # shellcheck disable=SC2046
     "$cc" "${WARN[@]}" $(size_flags "$cc") $(target_flags "$cc") $(link_flags "$cc") -o "$CLI" "${LIB_SRC[@]}" src/apty_cli.c
-    if [ "$OS" = macos ]; then
-        strip "$CLI"
-        codesign --force --sign - "$CLI"
-    fi
     echo "cli: $CLI $(wc -c <"$CLI" | tr -d ' ') bytes ($("$CLI" --version), $("$cc" -dumpmachine), limit $(cli_max "$cc"))"
 }
 

@@ -20,17 +20,20 @@ rather than changing it? Read `skills/acuens-pty/SKILL.md`.
   breakaway; no `PSEUDOCONSOLE_INHERIT_CURSOR`; no thread; `apty_close` ends the job, cancels the
   read and closes our pipe ends before `ClosePseudoConsole`. Imports: KERNEL32 and the UCRT only.
 - **POSIX rules**: `posix_openpt` (never openpty / forkpty / libutil), `ptsname_r` or
-  `TIOCPTYGNAME`, `setsid` + `TIOCSCTTY` in the child; allocation, the PATH search and `sysconf`
-  before `fork`, then async-signal-safe calls only (plus `ioctl`, Linux `close_range`) up to
-  `execve`, never `environ` changed; the errno through a close-on-exec pipe (`pipe2` with
-  `O_CLOEXEC` on Linux, a checked `FD_CLOEXEC` on macOS), signals to `-pid`, `EIO` is the end of
-  output. No `_GNU_SOURCE`. Linux links libc.so.6 only (glibc 2.34); macOS libSystem only.
+  `TIOCPTYGNAME`, the slave opened before the size or `O_NONBLOCK` is set (else `ENOTTY` on macOS),
+  `setsid` + `TIOCSCTTY` in the child; allocation, the PATH search and `sysconf` before `fork`, then
+  async-signal-safe calls only (plus `ioctl`, Linux `close_range`) up to `execve`, never `environ`
+  changed; the errno through a close-on-exec pipe (`pipe2` with `O_CLOEXEC` on Linux, a checked
+  `FD_CLOEXEC` on macOS), signals to `-pid`, `EIO` (macOS: 0 bytes) is the end of output; on macOS
+  `apty_wait` reads ahead (an exit waits until its output is read).
+  No `_GNU_SOURCE`. Linux links libc.so.6 only (glibc 2.34); macOS libSystem only.
 - **Strict inputs**: every length checked, every loop bounded; 16 CSI parameters, values stop at
   65535, OSC payloads over 4096 bytes are dropped whole, malformed UTF-8 is U+FFFD.
 - **Zero warnings**: `-std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -ffp-contract=off`, GCC and
   Clang, `aarch64-w64-mingw32` (`./build.sh audit arm64`), wasm32.
-- **Size gates**: the CLI at most 78,000 B (Linux GCC), 88,000 B (Windows GCC), 95,000 B (Clang,
-  macOS); the WASM module 28,000 B.
+- **Size gates**: the CLI at most 78,000 B (Linux GCC), 88,000 B (Windows GCC), 95,000 B (Clang),
+  105,000 B (macOS: 16 KiB pages; no `strip` or `codesign` after the link, the linker signs); the
+  WASM module 28,000 B.
 - **Tests are known answers**: never edit an expected screen to make a test pass; find the bug.
 - **CLI contract**: table-driven arguments in `apty_cli.c`; `--json` everywhere but `--help` /
   `--version`; exit 2 for any bad argument, 1 for runtime errors; one JSON object on stdout and

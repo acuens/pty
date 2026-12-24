@@ -69,9 +69,11 @@ with a full pipe), then the job, the process and the event.
 
 ## POSIX
 
-`posix_openpt(O_RDWR | O_NOCTTY)`, close-on-exec and non-blocking, `grantpt`, `unlockpt`, the slave's
-name from `ptsname_r` (Linux) or `TIOCPTYGNAME` (macOS), the size with `TIOCSWINSZ`. The parent opens
-the slave before `fork` so the master never reads `EIO` before the child has it, and closes it after.
+`posix_openpt(O_RDWR | O_NOCTTY)`, close-on-exec, `grantpt`, `unlockpt`, the slave's name from
+`ptsname_r` (Linux) or `TIOCPTYGNAME` (macOS). The parent opens the slave before `fork` so the master
+never reads `EIO` before the child has it, and closes it after. Only then come the size
+(`TIOCSWINSZ`, on the slave) and the non-blocking master: until its slave has been opened once, a
+macOS master answers `TIOCSWINSZ` (and on older systems `O_NONBLOCK`) with `ENOTTY`.
 The child resets signals and the mask, calls `setsid`, takes the slave as its controlling terminal,
 moves the error pipe to fd 3, puts the slave on 0, 1 and 2, closes everything above 3 (Linux
 `close_range`, else up to `sysconf(_SC_OPEN_MAX)` taken before `fork`), changes directory and calls
@@ -80,8 +82,12 @@ both before `fork`: nothing in the child allocates, locks or changes `environ`. 
 close-on-exec from its creation on Linux (`pipe2` with `O_CLOEXEC`) and by a checked `FD_CLOEXEC` on
 macOS; a failure writes errno to the pipe and exits 127, and the parent reaps it and returns
 `APTY_ERR_NOT_FOUND` / `APTY_ERR_PERM` with the errno (a program missing from `PATH` is found missing
-before `fork`). Signals go to the process group (`kill(-pid, ...)`); `EIO` from the master is the end of
-output, as on the other systems.
+before `fork`). Signals go to the process group (`kill(-pid, ...)`); `EIO` (Linux) or 0 bytes (macOS)
+from the master is the end of output.
+
+On macOS the exit of a session leader waits until the output in its terminal has been read. A caller
+that waits first and reads later would wait for ever, so there `apty_wait` reads ahead, up to 8 KiB
+kept in the `apty_proc`, and `apty_read` and `apty_poll` give it later.
 
 ## WebAssembly
 

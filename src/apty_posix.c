@@ -1,7 +1,7 @@
 /* apty_posix.c - Linux and macOS: posix_openpt (no libutil), a new session and process group for
  * the program, exec errors reported through a close-on-exec pipe (pipe2 with O_CLOEXEC on Linux,
- * pipe and a checked FD_CLOEXEC on macOS), EIO from the master read as the end of output, and the
- * termios helpers. Links libc only.
+ * pipe and a checked FD_CLOEXEC on macOS), EIO (Linux) or 0 (macOS) from the master read as the end
+ * of output, and the termios helpers. Links libc only.
  *
  * Everything that allocates or may lock (the environment, the PATH search, sysconf) happens before
  * fork. The child then calls only async-signal-safe functions (sigaction, sigprocmask, setsid,
@@ -42,10 +42,18 @@ void apty__sys_free(void *p) { free(p); }
 const char *apty_backend_name(void) { return "posix"; }
 int apty_backend_available(void) { return 1; }
 
+#if defined(__APPLE__)
+#define EARLY_MAX 8192 /* about what a Linux terminal holds unread; a macOS one holds 1024 */
+#endif
+
 struct apty_proc {
     int master;
     pid_t pid;
     int reaped, code, eof, exit_told;
+#if defined(__APPLE__)
+    size_t early_at, early_n; /* output apty_wait has read and apty_read not given yet */
+    char early[EARLY_MAX];
+#endif
 };
 
 /* ------------------------------------------------------------------ environment */
@@ -277,7 +285,7 @@ int apty_spawn(const apty_spawn_opts *o, apty_proc **out, int *os_error)
     rc = APTY_ERR_IO;
     master = posix_openpt(O_RDWR | O_NOCTTY);
     if (master < 0 || set_cloexec(master) < 0) goto fail;
-    if (fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK) < 0 || grantpt(master) < 0 || unlockpt(master) < 0) goto fail;
+    if (grantpt(master) < 0 || unlockpt(master) < 0) goto fail;
 #if defined(__APPLE__)
     if (ioctl(master, TIOCPTYGNAME, name) < 0) goto fail;
 #else
@@ -286,10 +294,12 @@ int apty_spawn(const apty_spawn_opts *o, apty_proc **out, int *os_error)
     APTY_MEMSET(&ws, 0, sizeof ws);
     ws.ws_col = o->cols ? o->cols : 80;
     ws.ws_row = o->rows ? o->rows : 24;
-    if (ioctl(master, TIOCSWINSZ, &ws) < 0) goto fail;
-    /* opened here so the master never reads EIO before the child has the slave */
+    /* opened here so the master never reads EIO before the child has the slave, and before anything is
+     * set: until its slave has been opened once, a macOS master refuses TIOCSWINSZ (and on older
+     * systems O_NONBLOCK) with ENOTTY */
     slave = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (slave < 0) goto fail;
+    if (slave < 0 || ioctl(slave, TIOCSWINSZ, &ws) < 0) goto fail;
+    if (fcntl(master, F_SETFL, fcntl(master, F_GETFL) | O_NONBLOCK) < 0) goto fail;
 #if defined(__linux__) && defined(SYS_pipe2)
     if (syscall(SYS_pipe2, ep, O_CLOEXEC) < 0) goto fail; /* close-on-exec from the start: no other thread's fork sees it open */
 #else
@@ -364,18 +374,61 @@ static void reap(apty_proc *p, int block)
     }
 }
 
+/* On macOS the exit of a session leader waits until the output in its terminal has been read, so a
+ * caller that waits first and reads later would wait for ever: apty_wait reads ahead, apty_read gives
+ * it later. Elsewhere an exit waits for nothing. */
+static void read_ahead(apty_proc *p)
+{
+#if defined(__APPLE__)
+    if (p->early_at) {
+        APTY_MEMMOVE(p->early, p->early + p->early_at, p->early_n);
+        p->early_at = 0;
+    }
+    while (!p->eof && p->early_n < sizeof p->early) {
+        ssize_t n = read(p->master, p->early + p->early_n, sizeof p->early - p->early_n);
+        if (n > 0) {
+            p->early_n += (size_t)n;
+            continue;
+        }
+        if (n == 0 || errno == EIO) p->eof = 1;
+        break;
+    }
+#else
+    (void)p;
+#endif
+}
+
+static int have_early(const apty_proc *p)
+{
+#if defined(__APPLE__)
+    return p->early_n > 0;
+#else
+    (void)p;
+    return 0;
+#endif
+}
+
 int apty_read(apty_proc *p, void *buf, size_t cap, size_t *got)
 {
     ssize_t n;
     if (got) *got = 0;
     if (!p || !buf || !got || !cap) return APTY_ERR_ARG;
+#if defined(__APPLE__)
+    if (p->early_n) {
+        *got = p->early_n < cap ? p->early_n : cap;
+        APTY_MEMCPY(buf, p->early + p->early_at, *got);
+        p->early_at += *got;
+        p->early_n -= *got;
+        return APTY_OK;
+    }
+#endif
     if (p->eof) return APTY_EOF;
     n = read(p->master, buf, cap);
     if (n > 0) {
         *got = (size_t)n;
         return APTY_OK;
     }
-    if (n == 0 || errno == EIO) { /* Linux: EIO once the last slave is closed */
+    if (n == 0 || errno == EIO) { /* the last slave is closed: EIO on Linux, 0 on macOS */
         p->eof = 1;
         return APTY_EOF;
     }
@@ -426,7 +479,7 @@ static int poll_impl(apty_proc *p, int timeout_ms, unsigned *events, int with_in
     if (events) *events = 0;
     if (!p || !events) return APTY_ERR_ARG;
     reap(p, 0);
-    if (p->eof || (p->reaped && !p->exit_told)) timeout_ms = 0;
+    if (p->eof || have_early(p) || (p->reaped && !p->exit_told)) timeout_ms = 0;
     pf[0].fd = p->master;
     pf[0].events = POLLIN;
     pf[0].revents = 0;
@@ -435,7 +488,7 @@ static int poll_impl(apty_proc *p, int timeout_ms, unsigned *events, int with_in
     pf[1].revents = 0;
     r = poll(pf, with_in ? 2u : 1u, timeout_ms);
     if (r < 0) return errno == EINTR ? APTY_TIMEOUT : APTY_ERR_IO; /* a signal handler ran */
-    if (p->eof || (pf[0].revents & (POLLIN | POLLHUP | POLLERR))) ev |= APTY_POLL_READ;
+    if (p->eof || have_early(p) || (pf[0].revents & (POLLIN | POLLHUP | POLLERR))) ev |= APTY_POLL_READ;
     if (with_in && (pf[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) ev |= APTY_POLL_STDIN;
     reap(p, 0);
     if (p->reaped) {
@@ -468,6 +521,9 @@ static int group_signal(apty_proc *p, int sig)
 {
     int a = kill(-p->pid, sig), b = p->reaped ? -1 : kill(p->pid, sig);
     if (a == 0 || b == 0) return APTY_OK;
+#if defined(__APPLE__)
+    if (p->reaped && errno == EPERM) return APTY_ERR_STATE; /* what macOS says of a group of zombies only */
+#endif
     return errno == ESRCH ? APTY_ERR_STATE : APTY_ERR_IO;
 }
 
@@ -500,12 +556,15 @@ int apty_wait(apty_proc *p, int timeout_ms, int *exit_code)
     long nap = 1;
     if (exit_code) *exit_code = -1;
     if (!p) return APTY_ERR_ARG;
-    if (timeout_ms < 0) reap(p, 1);
+#if !defined(__APPLE__)
+    if (timeout_ms < 0) reap(p, 1); /* macOS has to read ahead meanwhile */
+#endif
     end = now_ms() + (timeout_ms < 0 ? 0 : timeout_ms);
     for (;;) {
+        read_ahead(p);
         reap(p, 0);
         if (p->reaped) break;
-        if (now_ms() >= end) return APTY_TIMEOUT;
+        if (timeout_ms >= 0 && now_ms() >= end) return APTY_TIMEOUT;
         {
             struct timespec t;
             t.tv_sec = 0;

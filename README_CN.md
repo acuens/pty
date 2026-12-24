@@ -1,7 +1,7 @@
 # acuens/pty
 
 纯 C99、零第三方代码的伪终端与进程树管控库，外加 VT100 / xterm 解析器与虚拟屏幕。一个静态库、一个头文件、
-一个约 75 KB 的命令行程序；解析器与屏幕另编为约 23 KB、零导入的 WebAssembly 模块。
+一个约 75 KB（macOS 约 100 KB）的命令行程序；解析器与屏幕另编为约 23 KB、零导入的 WebAssembly 模块。
 
 它是 Acuens 终端栈（`pty -> sh -> term`）的最底层，也是 acuens/files、acuens/ssh、acuens/dock、acuens/vm
 内嵌终端以及浏览器 Web 终端共用的引擎。

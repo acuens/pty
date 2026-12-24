@@ -421,6 +421,9 @@ def audit_source(root):
          "the child calls no sysconf, allocator, execvp, getenv, stdio or exit and leaves environ alone"),
         (in_order(func_body(p, "apty_spawn"), "sysconf(_SC_OPEN_MAX)", "find_program(", "fork()") and "S_ISREG(" in func_body(p, "find_program"),
          "sysconf(_SC_OPEN_MAX) and the PATH search (execvp's rules) before fork"),
+        (in_order(func_body(p, "apty_spawn"), "unlockpt(", "open(name, O_RDWR | O_NOCTTY | O_CLOEXEC)", "ioctl(slave, TIOCSWINSZ", "F_SETFL", "fork()") and
+         not re.search(r"TIOCSWINSZ|F_SETFL", func_body(p, "apty_spawn").split("open(name", 1)[0]) and "read_ahead(p)" in func_body(p, "apty_wait"),
+         "macOS: the slave opened before the size and O_NONBLOCK are set (ENOTTY before that), apty_wait reads ahead (an exit waits for its output)"),
         ("_exit(127)" in p and "syscall(SYS_pipe2, ep, O_CLOEXEC) < 0) goto fail" in p and
          "pipe(ep) < 0 || set_cloexec(ep[0]) < 0 || set_cloexec(ep[1]) < 0) goto fail" in p and "F_GETFD" in func_body(p, "set_cloexec") and
          len(re.findall(r"\bset_cloexec\(", p)) - 1 == len(re.findall(r"\bset_cloexec\([^()]*\) < 0", p)),
@@ -456,7 +459,7 @@ def audit_source(root):
         print("audit source: layout of %d files; the public header includes stddef.h and stdint.h only, shows no OS type, has the whole API "
               "and every status; the core (%d files) includes apty_internal.h only and calls no C library or OS function; LoadLibrary / "
               "GetProcAddress only in apty_win.c; ConPTY from GetProcAddress, KILL_ON_JOB_CLOSE without breakaway, the job before "
-              "ResumeThread, no INHERIT_CURSOR, an overlapped pipe, the close order; posix_openpt without libutil, the child's order and "
+              "ResumeThread, no INHERIT_CURSOR, an overlapped pipe, the close order; posix_openpt without libutil, the slave opened before anything is set, the child's order and "
               "async-signal-safe calls up to execve (sysconf and the PATH search before fork), the close-on-exec error pipe (pipe2 on Linux, "
               "a checked FD_CLOEXEC on macOS), process groups, EIO; no math.h, openpty, _GNU_SOURCE, third-party header, -lutil, -lm or "
               "-lpthread; no PowerShell anywhere; Bash 3.2-safe build.sh that installs nothing; ASCII sources, UTF-8 docs, LF (%d checks)"
